@@ -1,6 +1,6 @@
 # Celo Arcade — Offline NES & SNES Retro Mini Console on ESP32 (4MB+)
 
-Turn any **ESP32 board with 4MB+ Flash** (**ESP32-C3 SuperMini**, **ESP32-S3 SuperMini / Zero**, **ESP32-S2 Mini**, **ESP32-C6 SuperMini**, or **Classic ESP32 DevKit / D1 Mini**) — with **zero wires, no soldering, and no external components** — into a **100% offline retro console** for **Nintendo (NES)** and **Super Nintendo (SNES)**. Open it in any Smart TV or PC browser and play using **smartphones as wireless controllers** or **Xbox / PlayStation / USB gamepads**, with built-in **English & Portuguese (`EN` / `PT`)** language switching and full gamepad navigation across every screen!
+Turn any **ESP32 board with 4MB+ Flash** (**ESP32-C3 SuperMini**, **ESP32-S3 SuperMini / Zero**, **ESP32-S2 Mini**, **ESP32-C6 SuperMini**, or **Classic ESP32 DevKit / D1 Mini**) — with **zero wires, no soldering, and no external components** — into a **100% offline retro console** for **Nintendo (NES)** and **Super Nintendo (SNES)**. Open it in any Smart TV or PC browser and play using **smartphones as wireless controllers** or **Xbox / PlayStation / USB gamepads**, with built-in **English & Portuguese (`EN` / `PT`)** language switching and full gamepad navigation across every screen! An optional **microSD card (classic ESP32, up to 32 GB)** expands the game library beyond the internal 2.5 MB and stores per-game battery saves (`.srm`) — see [microSD Expansion](#microsd-expansion-optional--classic-esp32-only).
 
 <p align="center">
   <img src="docs/tela-inicial.png" alt="Celo Arcade Home Screen" width="760">
@@ -34,6 +34,8 @@ Celo Arcade automatically detects your ESP32 chip at compile time and configures
 | **ESP32-S2 Mini** | 4 MB+ | `GPIO 15` | `GPIO 0` | `ESP32S2 Dev Module` |
 | **ESP32-C6 SuperMini** | 4 MB+ | `GPIO 15` | `GPIO 9` | `ESP32C6 Dev Module` |
 | **Classic ESP32 (WROOM / D1 Mini)** | 4 MB+ | `GPIO 2` | `GPIO 0` | `ESP32 Dev Module` |
+
+> **microSD support:** currently available **only on Classic ESP32** (SPI module, up to 32 GB FAT32). On C3/S3/S2/C6 the firmware automatically uses the internal LittleFS for ROMs and saves.
 
 ---
 
@@ -111,6 +113,8 @@ roms/
 └── Super Nintendo (SNES)/   # .sfc and .smc files
 ```
 
+**With a microSD card (classic ESP32):** you can also copy ROM files directly into the card's `/roms` folder (`FAT32`) from your PC card reader — they appear in the grid on the next refresh. Uploads from the methods below are stored **on the card** while it is inserted (otherwise on the internal flash).
+
 Then open **GAMES** → press **`Y`** (or click **`+ ADD`**) and choose any method:
 1. **From Smartphone (QR Code `/rom` — best for Smart TVs)**: scan the QR Code shown on the left side of the modal, select a `.nes` / `.sfc` / `.smc` file on your phone, and it streams over Wi-Fi through the ESP32 straight to the TV!
 2. **Import Entire `roms/` Folder (PC — 1 click)**: click **`IMPORT roms/ FOLDER (PC)`** and select your local `roms/` folder.
@@ -118,15 +122,15 @@ Then open **GAMES** → press **`Y`** (or click **`+ ADD`**) and choose any meth
 
 ---
 
-### Step 5 — Browse, Play & Manage Storage (4 MB Limit)
+### Step 5 — Browse, Play & Manage Storage
 
 <p align="center">
-  <img src="docs/menu-jogos.png" alt="Celo Arcade Cartridge Grid & 4 MB Storage Bar" width="760">
+  <img src="docs/menu-jogos.png" alt="Celo Arcade Cartridge Grid & Storage Bar" width="760">
 </p>
 
 - **2D Cartridge Grid**: navigate with `D-Pad / Left Stick`, switch categories (`ALL` / `NES` / `SNES`) with **`L` / `R`**, and press **`A`** to play in crisp **4:3** original aspect ratio.
-- **4.00 MB Storage Meter**: the top bar displays used space per console (red = NES, purple = SNES) and estimates how many more games fit.
-- **Delete Games Anytime**: highlight any cartridge and press **`X`** (or click **DELETE**) to free up space for new games.
+- **Storage Meter**: the top bar displays used space per console (red = NES, purple = SNES) and estimates how many more games fit. It reflects the **active backend**: internal flash (`2.5 MB` total) or `microSD X / Y GB` when a card is mounted.
+- **Delete Games Anytime**: highlight any cartridge and press **`X`** (or click **DELETE**) to free up space for new games (deletes from the active backend — the card when mounted, otherwise the internal flash).
 
 ---
 
@@ -134,7 +138,7 @@ Then open **GAMES** → press **`Y`** (or click **`+ ADD`**) and choose any meth
 
 ```text
 CeloArcade/
-├── CeloArcade.ino            # Multi-ESP32 firmware (Wi-Fi, HTTP, WebSocket, ROM Relay, mDNS, OTA)
+├── CeloArcade.ino            # Multi-ESP32 firmware (Wi-Fi, HTTP, WebSocket, ROM Relay, mDNS, OTA, microSD + battery saves)
 ├── web_assets.h              # Gzip-compressed web UI + NES & SNES emulators (~257 KB)
 ├── build_assets.ps1          # PowerShell script to rebuild web_assets.h after editing web/
 ├── roms/                     # Local folder for your own ROMs (ROM files are gitignored)
@@ -142,12 +146,13 @@ CeloArcade/
 │   ├── Super Nintendo (SNES)/
 │   └── README.md
 ├── web/
-│   ├── tv.html               # TV/PC UI + NES/SNES emulators (4:3) + 4 MB storage chart + Gamepad API
+│   ├── tv.html               # TV/PC UI + NES/SNES emulators (4:3) + storage meter (internal/microSD) + battery saves + Gamepad API
 │   ├── pad.html              # Mobile virtual controller (NES/SNES) + /rom upload screen
 │   ├── wifi.html             # Wi-Fi setup with full gamepad navigation & virtual keyboard
 │   ├── nes.min.js            # NES emulator core (JSNES)
 │   └── snes.min.js           # SNES emulator core (Snes9x 2005 JS)
 ├── docs/                     # English screenshots used in this README
+│   └── manual-tecnico-micro-sd.md  # PT-BR technical manual: microSD wiring, GPIO/port/IP maps, troubleshooting
 ├── .gitignore
 └── LICENSE
 ```
@@ -159,9 +164,14 @@ CeloArcade/
 Classic ESP32 boards can use a microSD card over SPI (VSPI: SCK=18, MOSI=23, MISO=19, CS=5) for the full game library plus per-game battery saves (`.srm`). Without a card (or on C3/S3/S2/C6 boards), everything transparently falls back to the internal LittleFS — including battery saves.
 
 - Card format: **FAT32 up to 32 GB**; firmware creates `/roms` and `/saves` automatically (you can also drag ROMs onto the card from your PC)
+- **Active backend**: when the card is mounted at boot it becomes the storage for ROMs and saves (the TV storage meter shows `microSD X / Y GB`); without a card the internal 2.5 MB LittleFS is used exactly as before. Inserting a card later is picked up on the next ROM listing; removing it requires a reboot to switch back
+- **Uploads/deletes** in the UI operate on the active backend (card when mounted, internal flash otherwise)
+- **Battery saves**: the TV loads `<rom>.srm` when a game starts and autosaves during play (NES) / periodically and on exit (SNES), flushing on HOME, `START+SELECT`, phone `CMD:HOME` or tab close. Saves are keyed by ROM filename — renaming a ROM file starts a fresh save slot. Limit: 512 KiB per save
+- **SNES save load**: the first launch of an SNES game discovers the emulator SRAM location in the background and stores it on the card (`/saves/.celo-base-*.txt`) so later launches (any browser, even incognito) load saves directly without resetting the emulator. If a launch still freezes when loading a save, close the game and reopen it once — the discovered base is then reused
 - Power the module's **5V pin from the board's 5V pin** (its AMS1117 regulator needs the headroom — never feed the module from the ESP32 3V3 pin, and never apply 5V to a module's 3.3V pin)
 - Use a direct USB port or a 5V/2A charger — unpowered USB hubs can brownout-reset the board when Wi-Fi starts
-- Full wiring diagrams for both common modules (MH-SD 8-pin and 6-pin/74HC4050), GPIO/port/IP maps and troubleshooting: [Technical manual (PT-BR)](docs/manual-tecnico-micro-sd.md)
+- Limitations: classic ESP32 only; FAT32 ≤32 GB (format on the PC — there is no web formatter); no savestates (the SNES in-emulator SAVE button remains session-only); no hot-swap during gameplay
+- Full wiring diagrams for both common modules (MH-SD 8-pin and 6-pin/74HC4050), GPIO/port/IP maps, flash partition map and troubleshooting: [Technical manual (PT-BR)](docs/manual-tecnico-micro-sd.md)
 
 ---
 
