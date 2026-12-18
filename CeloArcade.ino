@@ -3,6 +3,8 @@
 #include <Preferences.h>
 #include <ESPmDNS.h>
 #include <LittleFS.h>
+#include <SD.h>
+#include <SPI.h>
 #include <esp_http_server.h>
 #include <unistd.h>
 #include "web_assets.h"
@@ -34,6 +36,17 @@
   static constexpr int  PIN_BOOT = 0;     // Classic ESP32 BOOT button (active LOW)
   static constexpr bool LED_ACTIVE_LOW = false;
 #endif
+
+// microSD via SPI (VSPI) — apenas ESP32 clássico nesta fase (ver design.md D1)
+// VSPI padrao da variante esp32: SCK=18, MOSI=23, MISO=19; CS configurado abaixo.
+#if defined(CONFIG_IDF_TARGET_ESP32)
+  static constexpr int  SD_CS_PIN = 5;
+  static constexpr bool HAS_SD_SLOT = true;
+#else
+  static constexpr bool HAS_SD_SLOT = false;
+#endif
+static bool sd_ready = false;
+static const char* store_backend();  // definicao junto aos helpers de armazenamento (antes de /api/info)
 
 static inline void set_led(bool on) {
   digitalWrite(PIN_LED, (on ^ LED_ACTIVE_LOW) ? HIGH : LOW);
@@ -313,16 +326,17 @@ static esp_err_t wifi_post_handler(httpd_req_t* req) {
 }
 
 static esp_err_t info_get_handler(httpd_req_t* req) {
-  char json[280];
+  char json[340];
   snprintf(json, sizeof(json),
-           "{\"mode\":\"%s\",\"first_run\":%s,\"ssid\":\"%s\",\"ip\":\"%s\",\"static_ip\":\"%s\",\"p1\":%s,\"p2\":%s}",
+           "{\"mode\":\"%s\",\"first_run\":%s,\"ssid\":\"%s\",\"ip\":\"%s\",\"static_ip\":\"%s\",\"p1\":%s,\"p2\":%s,\"backend\":\"%s\"}",
            ap_mode ? "AP" : "STA",
            wifi_configured ? "false" : "true",
            json_escape(active_ssid).c_str(),
            active_ip.c_str(),
            saved_static_ip.c_str(),
            (p1_fd >= 0) ? "true" : "false",
-           (p2_fd >= 0) ? "true" : "false");
+           (p2_fd >= 0) ? "true" : "false",
+           store_backend());
   httpd_resp_set_type(req, "application/json");
   return httpd_resp_send(req, json, strlen(json));
 }
@@ -473,18 +487,68 @@ static String sanitize_rom_name(const String& raw) {
   return clean + ext;
 }
 
+// ===== Armazenamento: microSD (preferencial) ou LittleFS (fallback) =====
+static String fmt_u64(uint64_t v) {
+  char buf[24];
+  snprintf(buf, sizeof(buf), "%llu", static_cast<unsigned long long>(v));
+  return String(buf);
+}
+
+static bool store_ready() { return sd_ready || fs_ready; }
+static const char* store_backend() { return sd_ready ? "sd" : "littlefs"; }
+static fs::FS* active_fs() { return sd_ready ? static_cast<fs::FS*>(&SD) : static_cast<fs::FS*>(&LittleFS); }
+static String roms_dir() { return sd_ready ? "/roms" : "/r"; }
+static String saves_dir() { return "/saves"; }
+static String save_path_for(const String& romName) { return saves_dir() + "/" + romName + ".srm"; }
+// Base da SRAM no heap do emulador (descoberta em runtime, cacheada por ROM no cartao)
+static String sram_base_path(const String& romName) {
+  String key = romName;
+  int dot = key.lastIndexOf('.');
+  if (dot > 0) key = key.substring(0, dot);
+  String out;
+  for (size_t i = 0; i < key.length() && out.length() < 48; i++) {
+    char c = key[i];
+    bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+    out += ok ? c : '_';
+  }
+  if (out.length() == 0) out = "game";
+  return saves_dir() + "/.celo-base-" + out + ".txt";
+}
+static uint64_t store_total() { return sd_ready ? SD.totalBytes() : static_cast<uint64_t>(LittleFS.totalBytes()); }
+static uint64_t store_used() { return sd_ready ? SD.usedBytes() : static_cast<uint64_t>(LittleFS.usedBytes()); }
+
+static bool try_mount_sd() {
+#if defined(CONFIG_IDF_TARGET_ESP32)
+  if (sd_ready) return true;
+  if (!HAS_SD_SLOT) return false;
+  if (!SD.begin(static_cast<uint8_t>(SD_CS_PIN), SPI, 8000000, "/sd", 5, false)) {
+    Serial.println("[SD] microSD nao montado (sem cartao ou nao-FAT); usando LittleFS");
+    return false;
+  }
+  sd_ready = true;
+  if (!SD.exists("/roms")) SD.mkdir("/roms");
+  if (!SD.exists("/saves")) SD.mkdir("/saves");
+  Serial.printf("[SD] microSD montado: %s / %s bytes\n",
+                fmt_u64(SD.usedBytes()).c_str(), fmt_u64(SD.totalBytes()).c_str());
+  return true;
+#else
+  return false;
+#endif
+}
+
 static esp_err_t roms_list_get_handler(httpd_req_t* req) {
-  if (!fs_ready) {
-    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "LittleFS indisponivel");
+  if (!sd_ready) try_mount_sd();  // retry 1x por listagem (cartao inserido apos o boot)
+  if (!store_ready()) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Armazenamento indisponivel");
     return ESP_FAIL;
   }
-  size_t total = LittleFS.totalBytes();
-  size_t used = LittleFS.usedBytes();
-  size_t free_b = (total > used) ? (total - used) : 0;
+  uint64_t total = store_total();
+  uint64_t used = store_used();
+  uint64_t free_b = (total > used) ? (total - used) : 0;
 
-  String json = "{\"total\":" + String(total) + ",\"used\":" + String(used) + ",\"free\":" + String(free_b) + ",\"roms\":[";
+  String json = "{\"backend\":\"" + String(store_backend()) + "\",\"total\":" + fmt_u64(total) + ",\"used\":" + fmt_u64(used) + ",\"free\":" + fmt_u64(free_b) + ",\"roms\":[";
   bool first = true;
-  File dir = LittleFS.open("/r");
+  File dir = active_fs()->open(roms_dir());
   if (dir && dir.isDirectory()) {
     File f = dir.openNextFile();
     while (f) {
@@ -515,8 +579,8 @@ static esp_err_t roms_list_get_handler(httpd_req_t* req) {
 }
 
 static esp_err_t roms_upload_post_handler(httpd_req_t* req) {
-  if (!fs_ready) {
-    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "LittleFS indisponivel");
+  if (!store_ready()) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Armazenamento indisponivel");
     return ESP_FAIL;
   }
   String name = sanitize_rom_name(query_param(req, "name"));
@@ -531,21 +595,23 @@ static esp_err_t roms_upload_post_handler(httpd_req_t* req) {
     return ESP_FAIL;
   }
 
-  String pathRaw = "/r/" + name;
+  String romDir = roms_dir();
+  String pathRaw = romDir + "/" + name;
   String pathGz = pathRaw + ".gz";
-  if (LittleFS.exists(pathRaw)) LittleFS.remove(pathRaw);
-  if (LittleFS.exists(pathGz)) LittleFS.remove(pathGz);
+  fs::FS* store = active_fs();
+  if (store->exists(pathRaw)) store->remove(pathRaw);
+  if (store->exists(pathGz)) store->remove(pathGz);
 
-  size_t total = LittleFS.totalBytes();
-  size_t used = LittleFS.usedBytes();
-  size_t free_b = (total > used) ? (total - used) : 0;
-  if (static_cast<size_t>(remaining) + 8192 > free_b) {
+  uint64_t total = store_total();
+  uint64_t used = store_used();
+  uint64_t free_b = (total > used) ? (total - used) : 0;
+  if (static_cast<uint64_t>(remaining) + 8192 > free_b) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Espaco insuficiente no ESP32");
     return ESP_FAIL;
   }
 
   String targetPath = isGz ? pathGz : pathRaw;
-  File f = LittleFS.open(targetPath, FILE_WRITE);
+  File f = store->open(targetPath, FILE_WRITE);
   if (!f) {
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Falha ao criar arquivo");
     return ESP_FAIL;
@@ -572,8 +638,8 @@ static esp_err_t roms_upload_post_handler(httpd_req_t* req) {
   f.close();
 
   if (!ok) {
-    LittleFS.remove(targetPath);
-    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Falha ao gravar ROM na Flash");
+    store->remove(targetPath);
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Falha ao gravar ROM no armazenamento");
     return ESP_FAIL;
   }
 
@@ -581,15 +647,15 @@ static esp_err_t roms_upload_post_handler(httpd_req_t* req) {
   broadcast_roms_changed();
 
   String resp = "{\"ok\":true,\"name\":\"" + json_escape(name) + "\",\"size\":" + String(written)
-    + ",\"used\":" + String(LittleFS.usedBytes()) + ",\"total\":" + String(LittleFS.totalBytes()) + "}";
+    + ",\"used\":" + fmt_u64(store_used()) + ",\"total\":" + fmt_u64(store_total()) + "}";
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
   return httpd_resp_send(req, resp.c_str(), resp.length());
 }
 
 static esp_err_t roms_file_get_handler(httpd_req_t* req) {
-  if (!fs_ready) {
-    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "LittleFS indisponivel");
+  if (!store_ready()) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Armazenamento indisponivel");
     return ESP_FAIL;
   }
   String name = sanitize_rom_name(query_param(req, "name"));
@@ -597,15 +663,17 @@ static esp_err_t roms_file_get_handler(httpd_req_t* req) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Nome invalido");
     return ESP_FAIL;
   }
-  String pathGz = "/r/" + name + ".gz";
-  String pathRaw = "/r/" + name;
+  String romDir = roms_dir();
+  String pathGz = romDir + "/" + name + ".gz";
+  String pathRaw = romDir + "/" + name;
+  fs::FS* store = active_fs();
   bool isGz = false;
   File f;
-  if (LittleFS.exists(pathGz)) {
-    f = LittleFS.open(pathGz, FILE_READ);
+  if (store->exists(pathGz)) {
+    f = store->open(pathGz, FILE_READ);
     isGz = true;
-  } else if (LittleFS.exists(pathRaw)) {
-    f = LittleFS.open(pathRaw, FILE_READ);
+  } else if (store->exists(pathRaw)) {
+    f = store->open(pathRaw, FILE_READ);
   }
   if (!f) {
     httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "ROM nao encontrada");
@@ -632,8 +700,8 @@ static esp_err_t roms_file_get_handler(httpd_req_t* req) {
 }
 
 static esp_err_t roms_delete_post_handler(httpd_req_t* req) {
-  if (!fs_ready) {
-    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "LittleFS indisponivel");
+  if (!store_ready()) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Armazenamento indisponivel");
     return ESP_FAIL;
   }
   String name = sanitize_rom_name(query_param(req, "name"));
@@ -641,27 +709,252 @@ static esp_err_t roms_delete_post_handler(httpd_req_t* req) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Nome invalido");
     return ESP_FAIL;
   }
-  String pathRaw = "/r/" + name;
+  String romDir = roms_dir();
+  String pathRaw = romDir + "/" + name;
   String pathGz = pathRaw + ".gz";
+  fs::FS* store = active_fs();
   bool removed = false;
-  if (LittleFS.exists(pathGz)) removed = LittleFS.remove(pathGz) || removed;
-  if (LittleFS.exists(pathRaw)) removed = LittleFS.remove(pathRaw) || removed;
+  if (store->exists(pathGz)) removed = store->remove(pathGz) || removed;
+  if (store->exists(pathRaw)) removed = store->remove(pathRaw) || removed;
 
   if (removed) {
     Serial.printf("[ROM] Deletada da Flash: %s\n", name.c_str());
     broadcast_roms_changed();
   }
   String resp = "{\"ok\":" + String(removed ? "true" : "false")
-    + ",\"used\":" + String(LittleFS.usedBytes()) + ",\"total\":" + String(LittleFS.totalBytes()) + "}";
+    + ",\"used\":" + fmt_u64(store_used()) + ",\"total\":" + fmt_u64(store_total()) + "}";
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_send(req, resp.c_str(), resp.length());
+}
+
+// ===== Battery saves (.srm) por ROM, no backend ativo =====
+static constexpr int MAX_SAVE_BYTES = 512 * 1024;
+
+static esp_err_t saves_get_handler(httpd_req_t* req) {
+  if (!sd_ready) try_mount_sd();
+  if (!store_ready()) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Armazenamento indisponivel");
+    return ESP_FAIL;
+  }
+  String name = sanitize_rom_name(query_param(req, "name"));
+  if (name.length() == 0) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Nome invalido");
+    return ESP_FAIL;
+  }
+  fs::FS* store = active_fs();
+  String path = save_path_for(name);
+  if (!store->exists(path)) {
+    httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Save nao encontrado");
+    return ESP_FAIL;
+  }
+  File f = store->open(path, FILE_READ);
+  if (!f) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Falha ao ler save");
+    return ESP_FAIL;
+  }
+  httpd_resp_set_type(req, "application/octet-stream");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  esp_err_t err = ESP_OK;
+  char buf[2048];
+  while (f.available()) {
+    size_t n = f.read(reinterpret_cast<uint8_t*>(buf), sizeof(buf));
+    if (n == 0) break;
+    err = httpd_resp_send_chunk(req, buf, n);
+    if (err != ESP_OK) break;
+  }
+  f.close();
+  if (err == ESP_OK) err = httpd_resp_send_chunk(req, nullptr, 0);
+  return err;
+}
+
+static esp_err_t saves_post_handler(httpd_req_t* req) {
+  if (!sd_ready) try_mount_sd();
+  if (!store_ready()) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Armazenamento indisponivel");
+    return ESP_FAIL;
+  }
+  String name = sanitize_rom_name(query_param(req, "name"));
+  if (name.length() == 0) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Nome invalido");
+    return ESP_FAIL;
+  }
+  int remaining = req->content_len;
+  if (remaining <= 0) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Save vazio");
+    return ESP_FAIL;
+  }
+  if (remaining > MAX_SAVE_BYTES) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Save maior que 512 KiB");
+    return ESP_FAIL;
+  }
+
+  fs::FS* store = active_fs();
+  if (!store->exists(saves_dir())) store->mkdir(saves_dir());
+  String finalPath = save_path_for(name);
+  String tmpPath = finalPath + ".tmp";
+  if (store->exists(tmpPath)) store->remove(tmpPath);
+
+  File f = store->open(tmpPath, FILE_WRITE);
+  if (!f) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Falha ao criar save");
+    return ESP_FAIL;
+  }
+  uint8_t buf[2048];
+  size_t written = 0;
+  bool ok = true;
+  while (remaining > 0) {
+    int to_read = remaining > static_cast<int>(sizeof(buf)) ? static_cast<int>(sizeof(buf)) : remaining;
+    int r = httpd_req_recv(req, reinterpret_cast<char*>(buf), to_read);
+    if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+    if (r <= 0) { ok = false; break; }
+    if (f.write(buf, r) != static_cast<size_t>(r)) { ok = false; break; }
+    written += r;
+    remaining -= r;
+  }
+  f.close();
+
+  if (!ok) {
+    store->remove(tmpPath);
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Falha ao gravar save");
+    return ESP_FAIL;
+  }
+  // Escrita atomica: o save valido anterior so e substituido apos o tmp completo.
+  if (store->exists(finalPath)) store->remove(finalPath);
+  if (!store->rename(tmpPath, finalPath)) {
+    store->remove(tmpPath);
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Falha ao finalizar save");
+    return ESP_FAIL;
+  }
+  Serial.printf("[SAVE] %s (%u bytes, backend=%s)\n", finalPath.c_str(),
+                static_cast<unsigned>(written), store_backend());
+  String resp = "{\"ok\":true,\"name\":\"" + json_escape(name) + "\",\"size\":" + String(written) + "}";
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, resp.c_str(), resp.length());
+}
+
+static esp_err_t saves_delete_post_handler(httpd_req_t* req) {
+  if (!store_ready()) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Armazenamento indisponivel");
+    return ESP_FAIL;
+  }
+  String name = sanitize_rom_name(query_param(req, "name"));
+  if (name.length() == 0) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Nome invalido");
+    return ESP_FAIL;
+  }
+  fs::FS* store = active_fs();
+  String path = save_path_for(name);
+  bool removed = store->exists(path) && store->remove(path);
+  String resp = "{\"ok\":" + String(removed ? "true" : "false") + "}";
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, resp.c_str(), resp.length());
+}
+
+static esp_err_t saves_base_get_handler(httpd_req_t* req) {
+  if (!store_ready()) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Armazenamento indisponivel");
+    return ESP_FAIL;
+  }
+  String name = sanitize_rom_name(query_param(req, "name"));
+  if (name.length() == 0) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Nome invalido");
+    return ESP_FAIL;
+  }
+  fs::FS* store = active_fs();
+  String path = sram_base_path(name);
+  if (!store->exists(path)) {
+    httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Base nao encontrada");
+    return ESP_FAIL;
+  }
+  File f = store->open(path, FILE_READ);
+  if (!f) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Falha ao ler base");
+    return ESP_FAIL;
+  }
+  char buf[20] = {0};
+  size_t n = f.read(reinterpret_cast<uint8_t*>(buf), sizeof(buf) - 1);
+  f.close();
+  String digits;
+  for (size_t i = 0; i < n; i++) {
+    if (buf[i] >= '0' && buf[i] <= '9') digits += buf[i];
+  }
+  if (digits.length() == 0) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Base invalida");
+    return ESP_FAIL;
+  }
+  httpd_resp_set_type(req, "text/plain");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  return httpd_resp_send(req, digits.c_str(), digits.length());
+}
+
+static esp_err_t saves_base_post_handler(httpd_req_t* req) {
+  if (!sd_ready) try_mount_sd();
+  if (!store_ready()) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Armazenamento indisponivel");
+    return ESP_FAIL;
+  }
+  String name = sanitize_rom_name(query_param(req, "name"));
+  if (name.length() == 0) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Nome invalido");
+    return ESP_FAIL;
+  }
+  int remaining = req->content_len;
+  if (remaining <= 0 || remaining > 16) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Base invalida");
+    return ESP_FAIL;
+  }
+  char buf[17] = {0};
+  int rec = 0;
+  while (rec < remaining) {
+    int r = httpd_req_recv(req, buf + rec, remaining - rec);
+    if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+    if (r <= 0) break;
+    rec += r;
+  }
+  buf[rec] = '\0';
+  for (int i = 0; i < rec; i++) {
+    if (buf[i] < '0' || buf[i] > '9') {
+      httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Base invalida");
+      return ESP_FAIL;
+    }
+  }
+  if (rec == 0) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Base invalida");
+    return ESP_FAIL;
+  }
+  fs::FS* store = active_fs();
+  if (!store->exists(saves_dir())) store->mkdir(saves_dir());
+  String finalPath = sram_base_path(name);
+  String tmpPath = finalPath + ".tmp";
+  File f = store->open(tmpPath, FILE_WRITE);
+  if (!f) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Falha ao gravar base");
+    return ESP_FAIL;
+  }
+  bool ok = f.write(reinterpret_cast<uint8_t*>(buf), rec) == static_cast<size_t>(rec);
+  f.close();
+  if (!ok) {
+    store->remove(tmpPath);
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Falha ao gravar base");
+    return ESP_FAIL;
+  }
+  if (store->exists(finalPath)) store->remove(finalPath);
+  if (!store->rename(tmpPath, finalPath)) {
+    store->remove(tmpPath);
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Falha ao finalizar base");
+    return ESP_FAIL;
+  }
+  Serial.printf("[SAVE] base SRAM %s = %s (backend=%s)\n", finalPath.c_str(), buf, store_backend());
+  String resp = "{\"ok\":true,\"base\":" + String(buf) + "}";
+  httpd_resp_set_type(req, "application/json");
   return httpd_resp_send(req, resp.c_str(), resp.length());
 }
 
 static void start_server() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.max_open_sockets = 7;
-  config.max_uri_handlers = 18;
+  config.max_uri_handlers = 23;
   config.recv_wait_timeout = 30;
   config.send_wait_timeout = 30;
   config.lru_purge_enable = true;
@@ -687,6 +980,11 @@ static void start_server() {
   static const httpd_uri_t uri_roms_post = { "/api/roms", HTTP_POST, roms_upload_post_handler, nullptr, false, false, nullptr };
   static const httpd_uri_t uri_roms_file = { "/api/roms/file", HTTP_GET, roms_file_get_handler, nullptr, false, false, nullptr };
   static const httpd_uri_t uri_roms_del  = { "/api/roms/delete", HTTP_POST, roms_delete_post_handler, nullptr, false, false, nullptr };
+  static const httpd_uri_t uri_save_get = { "/api/saves", HTTP_GET, saves_get_handler, nullptr, false, false, nullptr };
+  static const httpd_uri_t uri_save_post = { "/api/saves", HTTP_POST, saves_post_handler, nullptr, false, false, nullptr };
+  static const httpd_uri_t uri_save_del = { "/api/saves/delete", HTTP_POST, saves_delete_post_handler, nullptr, false, false, nullptr };
+  static const httpd_uri_t uri_save_base_get = { "/api/saves/base", HTTP_GET, saves_base_get_handler, nullptr, false, false, nullptr };
+  static const httpd_uri_t uri_save_base_post = { "/api/saves/base", HTTP_POST, saves_base_post_handler, nullptr, false, false, nullptr };
   static const httpd_uri_t uri_ws = { "/ws", HTTP_GET, ws_handler, nullptr, true, false, nullptr };
 
   httpd_register_uri_handler(server, &uri_root);
@@ -703,6 +1001,11 @@ static void start_server() {
   httpd_register_uri_handler(server, &uri_roms_post);
   httpd_register_uri_handler(server, &uri_roms_file);
   httpd_register_uri_handler(server, &uri_roms_del);
+  httpd_register_uri_handler(server, &uri_save_get);
+  httpd_register_uri_handler(server, &uri_save_post);
+  httpd_register_uri_handler(server, &uri_save_del);
+  httpd_register_uri_handler(server, &uri_save_base_get);
+  httpd_register_uri_handler(server, &uri_save_base_post);
   httpd_register_uri_handler(server, &uri_ws);
   Serial.println("[HTTP] Servidor Web + WebSocket + LittleFS ROMs iniciado na porta 80");
 }
@@ -781,12 +1084,15 @@ static void start_fs() {
   fs_ready = LittleFS.begin(true);
   if (fs_ready) {
     if (!LittleFS.exists("/r")) LittleFS.mkdir("/r");
+    if (!LittleFS.exists("/saves")) LittleFS.mkdir("/saves");
     Serial.printf("[FS] LittleFS pronto: %u / %u bytes usados\n",
                   static_cast<unsigned>(LittleFS.usedBytes()),
                   static_cast<unsigned>(LittleFS.totalBytes()));
   } else {
     Serial.println("[FS] Falha ao montar LittleFS!");
   }
+  try_mount_sd();
+  Serial.printf("[FS] Backend ativo: %s\n", store_backend());
 }
 
 void setup() {

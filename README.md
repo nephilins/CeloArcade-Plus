@@ -154,6 +154,17 @@ CeloArcade/
 
 ---
 
+## microSD Expansion (Optional — Classic ESP32 Only)
+
+Classic ESP32 boards can use a microSD card over SPI (VSPI: SCK=18, MOSI=23, MISO=19, CS=5) for the full game library plus per-game battery saves (`.srm`). Without a card (or on C3/S3/S2/C6 boards), everything transparently falls back to the internal LittleFS — including battery saves.
+
+- Card format: **FAT32 up to 32 GB**; firmware creates `/roms` and `/saves` automatically (you can also drag ROMs onto the card from your PC)
+- Power the module's **5V pin from the board's 5V pin** (its AMS1117 regulator needs the headroom — never feed the module from the ESP32 3V3 pin, and never apply 5V to a module's 3.3V pin)
+- Use a direct USB port or a 5V/2A charger — unpowered USB hubs can brownout-reset the board when Wi-Fi starts
+- Full wiring diagrams for both common modules (MH-SD 8-pin and 6-pin/74HC4050), GPIO/port/IP maps and troubleshooting: [Technical manual (PT-BR)](docs/manual-tecnico-micro-sd.md)
+
+---
+
 ## Wireless OTA Updates
 
 - **Arduino IDE**: select the network port `celoarcade` under **Tools → Port**.

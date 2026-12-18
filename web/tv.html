@@ -746,7 +746,7 @@ html,body{
   const anyPressed = (b) => pressed(1, b) || pressed(2, b);
 
   // ===== 4. CONSOLE GAMES LIBRARY (ESP32 LittleFS FLASH, SHARED ACROSS PC & TV) =====
-  let espStorage = { total: 2621440, used: 0, free: 2621440 };
+  let espStorage = { total: 2621440, used: 0, free: 2621440, backend: 'littlefs' };
   const CAT_ALL = 'ALL';
   const CAT_NES = 'Nintendo (NES)';
   const CAT_SNES = 'Super Nintendo (SNES)';
@@ -796,7 +796,8 @@ html,body{
     return pal[Math.abs(h) % pal.length];
   }
   function fmtSize(bytes) {
-    return bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + ' MB' : Math.round(bytes / 1024) + ' KB';
+    return bytes >= 1073741824 ? (bytes / 1073741824).toFixed(2) + ' GB'
+      : bytes >= 1048576 ? (bytes / 1048576).toFixed(1) + ' MB' : Math.round(bytes / 1024) + ' KB';
   }
 
   async function gzipBytes(u8) {
@@ -820,7 +821,8 @@ html,body{
     espStorage = {
       total: Math.max(1, d.total || 2621440),
       used: d.used || 0,
-      free: d.free || 0
+      free: d.free || 0,
+      backend: d.backend || 'littlefs'
     };
     return (d.roms || []).map(it => ({
       name: it.name,
@@ -881,7 +883,7 @@ html,body{
     document.getElementById('cntAll').textContent = nesCnt + snesCnt;
     document.getElementById('cntNes').textContent = nesCnt;
     document.getElementById('cntSnes').textContent = snesCnt;
-    document.getElementById('stUsed').textContent = `${(total / 1048576).toFixed(2)} / ${(cap / 1048576).toFixed(2)} MB`;
+    document.getElementById('stUsed').textContent = (espStorage.backend === 'sd' ? 'microSD ' : '') + fmtSize(total) + ' / ' + fmtSize(cap);
     document.getElementById('stTop').classList.toggle('warn', pct >= 85);
     document.getElementById('barNes').style.width = nesPct.toFixed(2) + '%';
     document.getElementById('barSnes').style.width = snesPct.toFixed(2) + '%';
@@ -1133,7 +1135,92 @@ html,body{
     }
   }
 
-  function startNesEmu(arrayBuffer) {
+  // ===== BATTERY SAVE (.srm): NES shadow SRAM + SNES SRAM (patch no wrapper) =====
+  let currentRomName = null;
+  let nesShadowSram = null;
+  let saveDirty = false;
+  let nesSaveTimer = null, snesSaveTimer = null;
+
+  async function fetchSave(name) {
+    try {
+      const r = await fetch('/api/saves?name=' + encodeURIComponent(name), { cache: 'no-store' });
+      if (!r.ok) return null;
+      return await r.arrayBuffer();
+    } catch (_) { return null; }
+  }
+
+  async function postSave(name, buf) {
+    try {
+      const r = await fetch('/api/saves?name=' + encodeURIComponent(name), { method: 'POST', body: buf });
+      return r.ok;
+    } catch (_) { return false; }
+  }
+
+  // Base da SRAM (offset no heap do emulador) persistida no ESP32: sobrevive a aba anonima/navegador novo
+  let sramBaseSynced = false;
+  async function fetchSaveBase(name) {
+    try {
+      const r = await fetch('/api/saves/base?name=' + encodeURIComponent(name), { cache: 'no-store' });
+      if (!r.ok) return null;
+      const n = parseInt((await r.text()).trim(), 10);
+      return Number.isFinite(n) && n >= 0 ? n : null;
+    } catch (_) { return null; }
+  }
+
+  async function syncSramBaseToEsp() {
+    if (sramBaseSynced || !currentRomName) return;
+    try {
+      const gameName = currentRomName.split('.').slice(0, -1).join('.');
+      const b = localStorage.getItem('celoSramBase:' + gameName);
+      if (b === null) return;
+      const r = await fetch('/api/saves/base?name=' + encodeURIComponent(currentRomName), { method: 'POST', body: b });
+      if (r.ok) sramBaseSynced = true;
+    } catch (_) {}
+  }
+
+  function scheduleNesSave() {
+    if (nesSaveTimer) clearTimeout(nesSaveTimer);
+    nesSaveTimer = setTimeout(async () => {
+      nesSaveTimer = null;
+      if (saveDirty && nesShadowSram && currentRomName) {
+        if (await postSave(currentRomName, nesShadowSram.slice().buffer)) saveDirty = false;
+      }
+    }, 1500);
+  }
+
+  async function flushSave() {
+    if (nesSaveTimer) { clearTimeout(nesSaveTimer); nesSaveTimer = null; }
+    if (snesSaveTimer) { clearInterval(snesSaveTimer); snesSaveTimer = null; }
+    if (!currentRomName) return true;
+    try {
+      if (activeEmu === 'NES' && nesShadowSram && saveDirty) {
+        const ok = await postSave(currentRomName, nesShadowSram.slice().buffer);
+        if (ok) saveDirty = false;
+        return ok;
+      }
+      if (activeEmu === 'SNES' && typeof window.SUPERNINTENDO_EXPORT_SRAM === 'function') {
+        const b = window.SUPERNINTENDO_EXPORT_SRAM();
+        if (b && b.length) { const okS = await postSave(currentRomName, b.buffer); await syncSramBaseToEsp(); return okS; }
+      }
+    } catch (_) {}
+    return true;
+  }
+
+  function beaconSave() {
+    if (!currentRomName || !activeEmu) return;
+    try {
+      const url = '/api/saves?name=' + encodeURIComponent(currentRomName);
+      if (activeEmu === 'NES' && nesShadowSram && saveDirty) {
+        navigator.sendBeacon(url, new Blob([nesShadowSram.slice()], { type: 'application/octet-stream' }));
+      } else if (activeEmu === 'SNES' && typeof window.SUPERNINTENDO_EXPORT_SRAM === 'function') {
+        const b = window.SUPERNINTENDO_EXPORT_SRAM();
+        if (b && b.length) navigator.sendBeacon(url, new Blob([b], { type: 'application/octet-stream' }));
+      }
+    } catch (_) {}
+  }
+  window.addEventListener('pagehide', beaconSave);
+
+  function startNesEmu(arrayBuffer, sramBuf) {
     emuBox.innerHTML = '';
     const ncv = document.createElement('canvas');
     ncv.width = 256; ncv.height = 240;
@@ -1142,6 +1229,9 @@ html,body{
     nesImg = nesCtx.createImageData(256, 240);
     nesBuf32 = new Uint32Array(nesImg.data.buffer);
     nesAudWrite = 0; nesAudRead = 0;
+    nesShadowSram = new Uint8Array(8192);
+    saveDirty = false;
+    if (sramBuf) { try { nesShadowSram.set(new Uint8Array(sramBuf).subarray(0, 8192)); } catch (_) {} }
 
     if (SFX.isOn()) {
       try {
@@ -1168,6 +1258,15 @@ html,body{
       onAudioSample: (l, r) => {
         nesAudioL[nesAudWrite] = l; nesAudioR[nesAudWrite] = r;
         nesAudWrite = (nesAudWrite + 1) & 8191;
+      },
+      onBatteryRamWrite: (addr, val) => {
+        if (!nesShadowSram) return;
+        const i = addr - 24576;
+        if (i >= 0 && i < nesShadowSram.length) {
+          nesShadowSram[i] = val;
+          saveDirty = true;
+          scheduleNesSave();
+        }
       }
     });
 
@@ -1175,6 +1274,15 @@ html,body{
     let bin = '';
     for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
     nesInst.loadROM(bin);
+    // Injecao do battery save: SRAM do JSNES em cpu.mem a partir de 0x6000 (24576).
+    // cpu.mem e um Array comum neste bundle (sem .set): copiar por indice, como o loadBatteryRam interno.
+    try {
+      if (sramBuf && nesInst.cpu && nesInst.cpu.mem) {
+        var srcSave = new Uint8Array(sramBuf);
+        var nCopy = Math.min(8192, srcSave.length);
+        for (var zi = 0; zi < nCopy; zi++) nesInst.cpu.mem[24576 + zi] = srcSave[zi];
+      }
+    } catch (_) {}
     activeEmu = 'NES';
     sendPadMode('NES');
   }
@@ -1189,6 +1297,8 @@ html,body{
         if (!res.ok) throw new Error('Falha ao baixar ROM do ESP32 (HTTP ' + res.status + ')');
         romBuf = await res.arrayBuffer();
       }
+      const sramBuf = await fetchSave(item.name);
+      currentRomName = item.name;
       await loadScript(isNes ? '/nes.min.js' : '/snes.min.js');
       rxBanner.classList.remove('show');
       gamesView.classList.remove('show');
@@ -1197,11 +1307,14 @@ html,body{
       emuPrevMask[1] = 0; emuPrevMask[2] = 0; exitHoldMs = 0;
 
       if (isNes) {
-        startNesEmu(romBuf);
+        startNesEmu(romBuf, sramBuf);
       } else {
         emuBox.innerHTML = '';
         activeEmu = 'SNES';
         sendPadMode('SNES');
+        window.SUPERNINTENDO_SRAM_BASE = await fetchSaveBase(item.name);
+        sramBaseSynced = false;
+        window.SUPERNINTENDO_SRAM_DATA = sramBuf ? new Uint8Array(sramBuf) : null;
         window.embedSuperNintendo({
           container: 'emuBox',
           name: item.name,
@@ -1211,6 +1324,14 @@ html,body{
           backText: 'SAIR', soundText: 'SOM', loadText: 'CARREGAR', saveText: 'SALVAR',
           player1: SNES_P1_KEYS, player2: SNES_P2_KEYS
         });
+        setTimeout(async () => { try { if (typeof window.SUPERNINTENDO_EXPORT_SRAM === 'function') window.SUPERNINTENDO_EXPORT_SRAM(); } catch (_) {} await syncSramBaseToEsp(); }, 1500);
+        snesSaveTimer = setInterval(() => {
+          try {
+            if (typeof window.SUPERNINTENDO_EXPORT_SRAM !== 'function' || !currentRomName) return;
+            const b = window.SUPERNINTENDO_EXPORT_SRAM();
+            if (b && b.length) { postSave(currentRomName, b.buffer); syncSramBaseToEsp(); }
+          } catch (_) {}
+        }, 5000);
         window.SUPERNINTENDO_GAME_RUNNING = true;
         try { window.focus(); } catch (_) {}
       }
@@ -1219,7 +1340,8 @@ html,body{
     }
   }
 
-  function exitEmulator() {
+  async function exitEmulator() {
+    await flushSave();
     sendPadMode('SNES');
     location.replace('/?skip=1&games=1');
   }
@@ -1247,6 +1369,7 @@ html,body{
         setLanguage(m.slice(5), false);
       } else if (m === 'CMD:HOME') {
         if (activeEmu) {
+          await flushSave();
           sendPadMode('SNES');
           location.replace('/?skip=1');
         } else {
