@@ -152,7 +152,7 @@ CeloArcade/
 │   ├── nes.min.js            # NES emulator core (JSNES)
 │   └── snes.min.js           # SNES emulator core (Snes9x 2005 JS)
 ├── docs/                     # English screenshots used in this README
-│   └── manual-tecnico-micro-sd.md  # PT-BR technical manual: microSD wiring, GPIO/port/IP maps, troubleshooting
+│   └── technical-manual-micro-sd.md  # Technical manual: microSD wiring, GPIO/port/IP maps, troubleshooting
 ├── .gitignore
 └── LICENSE
 ```
@@ -171,7 +171,7 @@ Classic ESP32 boards can use a microSD card over SPI (VSPI: SCK=18, MOSI=23, MIS
 - Power the module's **5V pin from the board's 5V pin** (its AMS1117 regulator needs the headroom — never feed the module from the ESP32 3V3 pin, and never apply 5V to a module's 3.3V pin)
 - Use a direct USB port or a 5V/2A charger — unpowered USB hubs can brownout-reset the board when Wi-Fi starts
 - Limitations: classic ESP32 only; FAT32 ≤32 GB (format on the PC — there is no web formatter); no savestates (the SNES in-emulator SAVE button remains session-only); no hot-swap during gameplay
-- Full wiring diagrams for both common modules (MH-SD 8-pin and 6-pin/74HC4050), GPIO/port/IP maps, flash partition map and troubleshooting: [Technical manual (PT-BR)](docs/manual-tecnico-micro-sd.md)
+- Full wiring diagrams for both common modules (MH-SD 8-pin and 6-pin/74HC4050), GPIO/port/IP maps, flash partition map and troubleshooting: [Technical manual](docs/technical-manual-micro-sd.md)
 
 ---
 
