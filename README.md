@@ -1,4 +1,5 @@
-# Celo Arcade — Offline NES & SNES Retro Mini Console on ESP32 (4MB+)
+# Celo Arcade
+Offline NES & SNES Retro Mini Console on ESP32 (4MB+) + microSD card (32GB)
 
 Turn any **ESP32 board with 4MB+ Flash** (**ESP32-C3 SuperMini**, **ESP32-S3 SuperMini / Zero**, **ESP32-S2 Mini**, **ESP32-C6 SuperMini**, or **Classic ESP32 DevKit / D1 Mini**) — with **zero wires, no soldering, and no external components** — into a **100% offline retro console** for **Nintendo (NES)** and **Super Nintendo (SNES)**. Open it in any Smart TV or PC browser and play using **smartphones as wireless controllers** or **Xbox / PlayStation / USB gamepads**, with built-in **English & Portuguese (`EN` / `PT`)** language switching and full gamepad navigation across every screen! An optional **microSD card (classic ESP32, up to 32 GB)** expands the game library beyond the internal 2.5 MB and stores per-game battery saves (`.srm`) — see [microSD Expansion](#microsd-expansion-optional--classic-esp32-only).
 
