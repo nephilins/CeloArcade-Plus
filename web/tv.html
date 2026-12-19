@@ -50,6 +50,15 @@ html,body{
 .cat-pill.active.nes{background:#e63946;color:#fff;box-shadow:inset 0 3px 0 #ff8a93,inset 0 -3px 0 #8f1621}
 .cat-pill.active.snes{background:#8b45e6;color:#fff;box-shadow:inset 0 3px 0 #cda6ff,inset 0 -3px 0 #4d1c91}
 
+.g-search{display:flex;align-items:center;gap:8px;flex:1 1 260px;max-width:420px;min-width:180px}
+#romSearch{
+  flex:1;min-width:0;background:#111726;color:#eef4fa;border:3px solid #354566;
+  padding:8px 10px;font-family:inherit;font-size:13px;font-weight:900;outline:none;user-select:text;
+}
+#romSearch:focus{border-color:#ffd447}
+#romSearch::placeholder{color:#7d90ad}
+#searchCount{font-size:11px;font-weight:900;color:#ffd447;white-space:nowrap}
+
 .g-right{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .st-pill{
   background:#111726;border:3px solid #354566;padding:6px 12px;
@@ -89,6 +98,44 @@ html,body{
   gap:20px;
   align-content:start;
 }
+.g-grid.list{display:flex;flex-direction:column;gap:6px}
+
+/* Compact ROM list row (list view alternative to .cart) */
+.rom-row{
+  position:relative;display:flex;align-items:center;gap:12px;min-height:44px;
+  padding:8px 12px 8px 18px;background:#283450;border:4px solid #0e1320;border-radius:6px;
+  cursor:pointer;overflow:hidden;
+}
+.rom-row.nes{background:linear-gradient(180deg,#394154 0%,#282e3d 100%)}
+.rom-row.snes{background:linear-gradient(180deg,#3e365c 0%,#292340 100%)}
+.rom-row.cur{
+  border-color:#ffd447;
+  box-shadow:0 0 0 3px #0e1320, inset 0 3px 0 rgba(255,234,133,.35);
+  z-index:2;
+}
+.rom-stripe{position:absolute;left:0;top:0;bottom:0;width:8px}
+.rom-row-title{
+  flex:1;min-width:0;font-size:14px;font-weight:900;line-height:1.2;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.rom-row-sz{font-size:11px;font-weight:800;color:#9eb2ce;white-space:nowrap}
+.rom-row-play{font-size:11px;font-weight:900;color:#9ef7b2;white-space:nowrap}
+.rom-row.cur .rom-row-play{color:#52e07a}
+.rom-row-del{
+  background:transparent;border:none;color:#ff8a93;font-family:inherit;
+  font-size:11px;font-weight:900;cursor:pointer;padding:2px 4px;white-space:nowrap;
+}
+.rom-row-del:hover{text-decoration:underline}
+.rom-row.add-row{
+  background:rgba(40,52,80,.45);border:4px dashed #5d7094;
+  justify-content:center;color:#b9cae3;font-size:13px;font-weight:900;
+}
+.rom-row.add-row.cur{background:rgba(89,216,136,.16);border-style:solid;border-color:#ffd447;color:#fff}
+.rom-empty{
+  padding:28px 20px;text-align:center;border:4px dashed #5d7094;border-radius:8px;color:#c7d4e8;
+  display:flex;flex-direction:column;gap:14px;align-items:center;
+}
+.rom-empty-msg{font-size:15px;font-weight:900;word-break:break-word}
 
 /* Retro Cartridge Card */
 .cart{
@@ -265,7 +312,16 @@ html,body{
       <span class="sh-tag">R</span>
     </div>
 
+    <div class="g-search">
+      <input id="romSearch" type="text" autocomplete="off" spellcheck="false" placeholder="BUSCAR JOGO… ( / )">
+      <button class="cbtn sec" id="romClearBtn" type="button" style="display:none;padding:7px 10px" title="Limpar busca">×</button>
+      <span id="searchCount" style="display:none"></span>
+    </div>
+
     <div class="g-right">
+      <button class="cbtn sec" id="viewToggleBtn" type="button">☰ LISTA</button>
+      <button class="cbtn" id="openAddBtn" type="button">+ ADICIONAR</button>
+      <button class="cbtn sec" id="closeGamesBtn" type="button">INÍCIO</button>
       <div class="st-pill">
         <div class="st-top" id="stTop">
           <span>ARMAZENAMENTO</span>
@@ -277,8 +333,6 @@ html,body{
         </div>
         <div class="st-sub" id="stCap">Cabem aprox. +4 SNES ou +16 NES</div>
       </div>
-      <button class="cbtn" id="openAddBtn" type="button">+ ADICIONAR</button>
-      <button class="cbtn sec" id="closeGamesBtn" type="button">INÍCIO</button>
     </div>
   </div>
 
@@ -371,7 +425,7 @@ html,body{
   // ===== 0. I18N (PT / EN) =====
   const I18N = {
     pt: {
-      tGames: 'JOGOS', tPad: 'CONECTAR CONTROLE', tWifi: 'CONFIGURAR WI-FI', tLang: 'IDIOMA: PORTUGUES',
+      tGames: 'JOGOS', tPad: 'CONECTAR CONTROLE', tWifi: 'CONFIGURAR WI-FI', tLang: 'IDIOMA: PORTUGUES', station: 'TELA', stationFull: 'TELAS CHEIAS',
       sound: 'SOM', all: 'TODOS', storage: 'ARMAZENAMENTO', addBtn: '+ ADICIONAR', homeBtn: 'INÍCIO',
       pCat: 'Categoria', pNav: 'Navegar', pPlay: 'Jogar', pAdd: 'Adicionar', pDel: 'Deletar', pHome: 'Início',
       addTitle: 'ADICIONAR JOGO (NES / SNES)', limit: 'FLASH ESP32 (GZIP)', phoneSend: 'ENVIAR PELO CELULAR',
@@ -387,10 +441,14 @@ html,body{
       freeLbl: (f, s, n) => `Livre no ESP32: ${f} • ~${s} SNES ou ~${n} NES`,
       rxMsg: (n, p) => `Enviando para o ESP32: ${n} (${p}%)...`,
       limHit: (a, k) => `Memória do ESP32 cheia! ${a} salvo(s), ${k} não coube(ram) — delete algum jogo (X).`,
-      addedOk: (a) => `${a} jogo(s) salvo(s) na memória do ESP32!`
+      addedOk: (a) => `${a} jogo(s) salvo(s) na memória do ESP32!`,
+      searchPh: 'BUSCAR JOGO… ( / )', searchClear: 'LIMPAR BUSCA',
+      viewList: '☰ LISTA', viewGrid: '▦ GRADE',
+      searchCount: (n) => `${n} resultado(s)`,
+      noResults: (q) => `Nenhum jogo encontrado para “${q}”`
     },
     en: {
-      tGames: 'GAMES', tPad: 'CONNECT CONTROLLER', tWifi: 'WI-FI SETUP', tLang: 'LANGUAGE: ENGLISH',
+      tGames: 'GAMES', tPad: 'CONNECT CONTROLLER', tWifi: 'WI-FI SETUP', tLang: 'LANGUAGE: ENGLISH', station: 'SCREEN', stationFull: 'SCREENS FULL',
       sound: 'SOUND', all: 'ALL', storage: 'STORAGE', addBtn: '+ ADD', homeBtn: 'HOME',
       pCat: 'Category', pNav: 'Navigate', pPlay: 'Play', pAdd: 'Add', pDel: 'Delete', pHome: 'Home',
       addTitle: 'ADD GAME (NES / SNES)', limit: 'ESP32 FLASH (GZIP)', phoneSend: 'SEND FROM PHONE',
@@ -406,7 +464,11 @@ html,body{
       freeLbl: (f, s, n) => `ESP32 Free: ${f} • ~${s} SNES or ~${n} NES`,
       rxMsg: (n, p) => `Uploading to ESP32: ${n} (${p}%)...`,
       limHit: (a, k) => `ESP32 Flash full! ${a} saved, ${k} skipped — delete a game (X) to free space.`,
-      addedOk: (a) => `${a} game(s) saved to ESP32 Flash!`
+      addedOk: (a) => `${a} game(s) saved to ESP32 Flash!`,
+      searchPh: 'SEARCH GAME… ( / )', searchClear: 'CLEAR SEARCH',
+      viewList: '☰ LIST', viewGrid: '▦ GRID',
+      searchCount: (n) => `${n} result(s)`,
+      noResults: (q) => `No game found for "${q}"`
     }
   };
   let lang = 'pt';
@@ -419,6 +481,10 @@ html,body{
     document.getElementById('stTop').querySelector('span').textContent = L.storage;
     document.getElementById('openAddBtn').textContent = L.addBtn;
     document.getElementById('closeGamesBtn').textContent = L.homeBtn;
+    romSearchInput.placeholder = L.searchPh;
+    romClearBtn.title = L.searchClear;
+    updateViewToggleLabel();
+    updateSearchUI(lastFilteredCount);
     document.getElementById('dragOv').textContent = L.dragHint;
     const prompts = document.querySelectorAll('.g-footer .prompt');
     const pTexts = [L.pCat, L.pNav, L.pPlay, L.pAdd, L.pDel, L.pHome];
@@ -598,7 +664,10 @@ html,body{
   const BIT = { U: 1, D: 2, L: 4, R: 8, A: 16, B: 32, START: 64, MENU: 128, X: 256, Y: 512, LSH: 1024, RSH: 2048 };
   const padNet = { 1: 0, 2: 0 }, padKey = { 1: 0, 2: 0 }, padGp = { 1: 0, 2: 0 };
   const padNow = { 1: 0, 2: 0 }, padPrev = { 1: 0, 2: 0 };
-  const conn = { p1: false, p2: false, gp1: false, gp2: false };
+  const conn = { p1: false, p2: false, gp1: false, gp2: false, station: 0, stationFull: false };
+  function stationQuery() {
+    return conn.station >= 1 ? '?station=' + conn.station : '';
+  }
   let ws = null;
   let activeEmu = null; // null | 'NES' | 'SNES'
   let exitHoldMs = 0;
@@ -733,6 +802,14 @@ html,body{
   window.addEventListener('keydown', (e) => {
     SFX.unlock();
     if ((e.code === 'Escape' || e.key === 'Escape') && activeEmu) { exitEmulator(); return; }
+    if (document.activeElement === romSearchInput) {
+      if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); romSearchInput.blur(); }
+      return;
+    }
+    if ((e.key === '/' || e.code === 'Slash') && !activeEmu && gamesView.classList.contains('show') &&
+        !addModal.classList.contains('show') && !delModal.classList.contains('show')) {
+      e.preventDefault(); romSearchInput.focus(); return;
+    }
     const k = resolveKey(e);
     if (k) { e.preventDefault(); padKey[k[0]] |= k[1]; }
   });
@@ -770,8 +847,16 @@ html,body{
   const catAllBtn = document.getElementById('catAll');
   const catNesBtn = document.getElementById('catNes');
   const catSnesBtn = document.getElementById('catSnes');
+  const romSearchInput = document.getElementById('romSearch');
+  const romClearBtn = document.getElementById('romClearBtn');
+  const searchCountEl = document.getElementById('searchCount');
+  const viewToggleBtn = document.getElementById('viewToggleBtn');
 
   let activeCat = CAT_ALL;
+  let searchQuery = '';
+  let lastFilteredCount = 0;
+  let viewMode = 'grid';
+  try { const svView = localStorage.getItem('celoView'); if (svView === 'list' || svView === 'grid') viewMode = svView; } catch (_) {}
   let cachedRoms = [];
   let gridCards = [];
   let gridIdx = 0;
@@ -788,6 +873,28 @@ html,body{
     s = s.replace(/\s*(\([^)]*\)|\[[^\]]*\])/g, '').trim();
     s = s.replace(/^(.+),\s*The(\s*[-:]|$)/i, 'The $1$2');
     return s || name;
+  }
+  function normSearch(s) {
+    return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+  }
+  function matchesSearch(it, q) {
+    const nq = normSearch(q);
+    return !nq || normSearch(cleanRomTitle(it.name)).includes(nq) || normSearch(it.name).includes(nq);
+  }
+  function updateSearchUI(filteredCount) {
+    const hasQuery = normSearch(searchQuery).length > 0;
+    romClearBtn.style.display = hasQuery ? '' : 'none';
+    searchCountEl.style.display = hasQuery ? '' : 'none';
+    if (hasQuery) searchCountEl.textContent = tr().searchCount(filteredCount);
+  }
+  function updateViewToggleLabel() {
+    viewToggleBtn.textContent = viewMode === 'list' ? tr().viewGrid : tr().viewList;
+  }
+  function clearSearch() {
+    searchQuery = '';
+    romSearchInput.value = '';
+    gridIdx = 0;
+    renderRomGrid();
   }
   function hashAccent(str) {
     const pal = ['#e63946', '#2db7f5', '#52c932', '#f59e0b', '#8b45e6', '#ec4899', '#14b8a6'];
@@ -899,6 +1006,7 @@ html,body{
   }
 
   function getGridCols() {
+    if (viewMode === 'list') return 1;
     if (gridCards.length < 2) return 1;
     const y0 = gridCards[0].offsetTop;
     let cols = 0;
@@ -920,17 +1028,55 @@ html,body{
   catNesBtn.addEventListener('click', () => { SFX.blip(); setCategory(CAT_NES); });
   catSnesBtn.addEventListener('click', () => { SFX.blip(); setCategory(CAT_SNES); });
 
+  romSearchInput.addEventListener('input', () => {
+    searchQuery = romSearchInput.value;
+    gridIdx = 0;
+    renderRomGrid();
+  });
+  romClearBtn.addEventListener('click', () => { SFX.blip(); clearSearch(); romSearchInput.focus(); });
+  viewToggleBtn.addEventListener('click', () => {
+    SFX.blip();
+    viewMode = viewMode === 'list' ? 'grid' : 'list';
+    try { localStorage.setItem('celoView', viewMode); } catch (_) {}
+    updateViewToggleLabel();
+    renderRomGrid();
+  });
+
   function renderRomGrid() {
+    const hasQuery = normSearch(searchQuery).length > 0;
     const filtered = cachedRoms
       .filter(it => activeCat === CAT_ALL || (it.cat || detectCat(it.name)) === activeCat)
+      .filter(it => matchesSearch(it, searchQuery))
       .sort((a, b) => cleanRomTitle(a.name).localeCompare(cleanRomTitle(b.name)));
+    lastFilteredCount = filtered.length;
 
+    romGrid.classList.toggle('list', viewMode === 'list');
+    updateSearchUI(filtered.length);
     romGrid.innerHTML = '';
     gridCards = [];
 
     filtered.forEach((it, idx) => {
       const isNes = (it.cat || detectCat(it.name)) === CAT_NES;
       const title = cleanRomTitle(it.name);
+      if (viewMode === 'list') {
+        const row = document.createElement('div');
+        row.className = 'rom-row ' + (isNes ? 'nes' : 'snes');
+        row.dataset.romName = it.name;
+        row.innerHTML = `
+          <div class="rom-stripe" style="background:${hashAccent(title)}"></div>
+          <span class="badge-sys ${isNes ? 'nes' : 'snes'}">${isNes ? 'NES' : 'SNES'}</span>
+          <span class="rom-row-title"></span>
+          <span class="rom-row-sz">${fmtSize(it.size || 0)}</span>
+          <span class="rom-row-play">${tr().playTag}</span>
+          <button class="rom-row-del" type="button">${tr().delTag}</button>`;
+        row.querySelector('.rom-row-title').textContent = title;
+        row.addEventListener('mouseenter', () => { gridIdx = idx; updateGridFocus(); });
+        row.addEventListener('click', () => launchRom(it));
+        row.querySelector('.rom-row-del').addEventListener('click', (e) => { e.stopPropagation(); askDeleteRom(it.name); });
+        romGrid.appendChild(row);
+        gridCards.push(row);
+        return;
+      }
       const card = document.createElement('div');
       card.className = 'cart ' + (isNes ? 'nes' : 'snes');
       card.dataset.romName = it.name;
@@ -955,16 +1101,37 @@ html,body{
       gridCards.push(card);
     });
 
-    // Always include a clean "+ ADICIONAR JOGO" card at the end of the grid
-    const addCard = document.createElement('div');
-    addCard.className = 'cart add-card';
-    addCard.dataset.action = 'add';
-    addCard.innerHTML = `<div class="add-plus">+</div><div style="font-size:14px;font-weight:900">${tr().addCard}</div><div style="font-size:11px;opacity:.8">${tr().addSub}</div>`;
-    const addIdx = gridCards.length;
-    addCard.addEventListener('mouseenter', () => { gridIdx = addIdx; updateGridFocus(); });
-    addCard.addEventListener('click', openAddModal);
-    romGrid.appendChild(addCard);
-    gridCards.push(addCard);
+    if (hasQuery && filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'rom-empty';
+      empty.innerHTML = `<div class="rom-empty-msg"></div><button class="cbtn sec" type="button"></button>`;
+      empty.querySelector('.rom-empty-msg').textContent = tr().noResults(String(searchQuery).trim());
+      const clearBtn = empty.querySelector('button');
+      clearBtn.textContent = tr().searchClear;
+      clearBtn.addEventListener('click', () => { SFX.blip(); clearSearch(); });
+      romGrid.appendChild(empty);
+    } else if (viewMode === 'list') {
+      const addRow = document.createElement('div');
+      addRow.className = 'rom-row add-row';
+      addRow.dataset.action = 'add';
+      addRow.textContent = '+ ' + tr().addCard;
+      const addIdx = gridCards.length;
+      addRow.addEventListener('mouseenter', () => { gridIdx = addIdx; updateGridFocus(); });
+      addRow.addEventListener('click', openAddModal);
+      romGrid.appendChild(addRow);
+      gridCards.push(addRow);
+    } else {
+      // Always include a clean "+ ADICIONAR JOGO" card at the end of the grid
+      const addCard = document.createElement('div');
+      addCard.className = 'cart add-card';
+      addCard.dataset.action = 'add';
+      addCard.innerHTML = `<div class="add-plus">+</div><div style="font-size:14px;font-weight:900">${tr().addCard}</div><div style="font-size:11px;opacity:.8">${tr().addSub}</div>`;
+      const addIdx = gridCards.length;
+      addCard.addEventListener('mouseenter', () => { gridIdx = addIdx; updateGridFocus(); });
+      addCard.addEventListener('click', openAddModal);
+      romGrid.appendChild(addCard);
+      gridCards.push(addCard);
+    }
 
     if (gridIdx >= gridCards.length) gridIdx = Math.max(0, gridCards.length - 1);
     updateGridFocus();
@@ -988,7 +1155,7 @@ html,body{
   // Unified Add Game Modal (with inline QR Code for /rom!)
   function openAddModal() {
     SFX.select();
-    const romUrl = location.origin + '/rom';
+    const romUrl = location.origin + '/rom' + stationQuery();
     document.getElementById('addQrUrl').textContent = romUrl;
     const qcv = document.getElementById('addQrCv');
     QR.renderTo(qcv.getContext('2d'), romUrl, 0, 0, 190, false);
@@ -1383,6 +1550,9 @@ html,body{
         if (gamesView.classList.contains('show')) {
           await refreshRomLibrary();
         }
+      } else if (m.startsWith('T:')) {
+        conn.station = parseInt(m.slice(2), 10) || 0;
+        conn.stationFull = conn.station === 0;
       } else if (m.startsWith('P:')) {
         const pts = m.split(':');
         conn.p1 = pts[1] === '1'; conn.p2 = pts[2] === '1';
@@ -1515,17 +1685,17 @@ html,body{
     const p1Txt = conn.gp1 ? 'GAMEPAD' : (conn.p1 ? 'ONLINE' : 'OFF');
     const p2Txt = conn.gp2 ? 'GAMEPAD' : (conn.p2 ? 'ONLINE' : 'OFF');
     pxText(`P1: ${p1Txt}   P2: ${p2Txt}`, 28, 668, 22, (conn.p1 || conn.p2 || conn.gp1 || conn.gp2) ? '#9ef763' : '#ffd447', null, 'left');
-    pxText(`${location.host}`, W / 2, 668, 22, '#ffffff', null, 'center');
+    pxText(`${location.host}${conn.station >= 1 ? ' • ' + tr().station + ' ' + conn.station : (conn.stationFull ? ' • ' + tr().stationFull : '')}`, W / 2, 668, 22, '#ffffff', null, 'center');
     pxText(`${tr().sound}: ${SFX.isOn() ? 'ON' : 'OFF'}`, W - 28, 668, 22, '#ffd447', null, 'right');
     addHot(W - 180, 640, 170, 60, () => SFX.toggle());
     addHot(16, 640, 340, 60, () => { showPadQR = true; SFX.select(); });
   }
 
   function drawPadQROverlay() {
-    const url = location.origin + '/controle';
+    const url = location.origin + '/controle' + stationQuery();
     ctx.fillStyle = 'rgba(27,34,54,0.78)'; ctx.fillRect(0, 0, W, H);
     stoneBox(290, 60, 700, 600, false, '#d9e4f0', '#ffffff', '#6a7890');
-    pxText(tr().qrTitle, W / 2, 114, 27, '#ffd447', '#d49017', 'center');
+    pxText(tr().qrTitle + (conn.station >= 1 ? ' — ' + tr().station + ' ' + conn.station : ''), W / 2, 114, 27, '#ffd447', '#d49017', 'center');
     pxText(tr().qrSub, W / 2, 156, 17, '#1b2236', null, 'center', null);
     QR.draw(url, W / 2 - 135, 190, 270);
     pxText(url, W / 2, 498, 24, '#14689c', null, 'center', null);
@@ -1593,9 +1763,13 @@ html,body{
         const i = CAT_ORDER.indexOf(activeCat);
         SFX.blip(); setCategory(CAT_ORDER[(i + 1) % CAT_ORDER.length]);
       } else if (anyPressed(BIT.R) && gridCards.length) {
-        gridIdx = (gridIdx + 1) % gridCards.length; updateGridFocus(); SFX.blip();
+        if (viewMode === 'list') gridIdx = Math.min(gridCards.length - 1, gridIdx + 10);
+        else gridIdx = (gridIdx + 1) % gridCards.length;
+        updateGridFocus(); SFX.blip();
       } else if (anyPressed(BIT.L) && gridCards.length) {
-        gridIdx = (gridIdx + gridCards.length - 1) % gridCards.length; updateGridFocus(); SFX.blip();
+        if (viewMode === 'list') gridIdx = Math.max(0, gridIdx - 10);
+        else gridIdx = (gridIdx + gridCards.length - 1) % gridCards.length;
+        updateGridFocus(); SFX.blip();
       } else if (anyPressed(BIT.D) && gridCards.length) {
         const cols = getGridCols();
         gridIdx = Math.min(gridCards.length - 1, gridIdx + cols); updateGridFocus(); SFX.blip();

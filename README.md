@@ -90,6 +90,12 @@ Celo Arcade automatically detects your ESP32 chip at compile time and configures
   - From the Home screen, open **CONNECT CONTROLLER** and scan the QR Code with up to **2 smartphones** (`PLAYER 1` blue, `PLAYER 2` pink).
   - Layout automatically switches between **NES** and **SNES** (`X`, `Y`, `A`, `B`, `L`, `R`, `START`, `SELECT`).
   - Tap the red **`HOME`** button anytime to close the running game and return to the Home screen.
+- **Two independent stations (2 screens + up to 4 phones)**:
+  - Open the home page on a second tablet/TV as well — it becomes **SCREEN 2** (the footer shows the number; the first screen is SCREEN 1).
+  - Each screen's QR Code is station-specific: scan **that screen's** QR with its phones (1st/2nd phone → SCREEN 1 PLAYER 1/2, 3rd/4th → SCREEN 2 PLAYER 1/2; the phone chip confirms e.g. `SCREEN 2 • PLAYER 1`). Plain `/controle` links without the QR keep the old connection-order pairing.
+  - Stations are fully independent: inputs, `HOME`, and NES/SNES layout switching affect only that station's game — two different games can run at once.
+  - Extra phones are **spectators** (connected, controlling nothing) until a slot frees and they reconnect; a third screen shows **SCREENS FULL**, can browse/play locally, and is promoted to a vacant station automatically when one frees up.
+  - Caveat: playing the **same ROM on both stations** shares one battery save per game — the last autosave wins.
 - **Xbox / PlayStation / Switch Pro / 8BitDo / USB Gamepads**:
   - Pair up to **2 Bluetooth or USB controllers** directly to your **PC or Smart TV** (uses the browser's native *Gamepad API* — works even mixed: e.g., P1 Xbox + P2 Phone!).
   - **Exit running game**: hold **`START + SELECT`** for ~1 second.
@@ -128,9 +134,14 @@ Then open **GAMES** → press **`Y`** (or click **`+ ADD`**) and choose any meth
   <img src="docs/menu-jogos.png" alt="Celo Arcade Cartridge Grid & Storage Bar" width="760">
 </p>
 
-- **2D Cartridge Grid**: navigate with `D-Pad / Left Stick`, switch categories (`ALL` / `NES` / `SNES`) with **`L` / `R`**, and press **`A`** to play in crisp **4:3** original aspect ratio.
-- **Storage Meter**: the top bar displays used space per console (red = NES, purple = SNES) and estimates how many more games fit. It reflects the **active backend**: internal flash (`2.5 MB` total) or `microSD X / Y GB` when a card is mounted.
-- **Delete Games Anytime**: highlight any cartridge and press **`X`** (or click **DELETE**) to free up space for new games (deletes from the active backend — the card when mounted, otherwise the internal flash).
+- **Cartridge Grid or Compact List**: toggle between the retro cartridge grid and a dense list view (one row per game: `NES`/`SNES` badge, title, size, play/delete) with the **`☰ LIST` / `▦ GRID`** button in the header — the choice is saved in the browser and the grid remains the default. The list is the fast way to browse large microSD libraries: `D-Pad ↑↓` moves row by row, `←→` jumps 10 at a time. In both views navigate with `D-Pad / Left Stick`, switch categories (`ALL` / `NES` / `SNES`) with **`L` / `R`**, and press **`A`** to play in crisp **4:3** original aspect ratio.
+- **Instant Search**: type in the header search field (or press **`/`** on a physical keyboard) to filter the library instantly, combined with the active category. Matching is case- and accent-insensitive (`pokemon` finds *Pokémon*) and also matches raw file names (tags like `(USA)`), with a result count, a `×` clear button, and a "no game found" state with clear-search. Typing never triggers game actions; **`Enter`/`Esc`** returns focus to navigation. *(Search typing requires a physical keyboard/mouse — gamepad and phone controllers browse the filtered results.)*
+- **Storage Meter**: at the top-right, after **HOME**, the meter displays used space per console (red = NES, purple = SNES) and estimates how many more games fit. It reflects the **active backend**: internal flash (`2.5 MB` total) or `microSD X / Y GB` when a card is mounted.
+- **Delete Games Anytime**: highlight any cartridge/row and press **`X`** (or click **DELETE**) to free up space for new games (deletes from the active backend — the card when mounted, otherwise the internal flash).
+
+<p align="center">
+  <img src="docs/games-list-search.png" alt="Celo Arcade List View with Instant Search" width="760">
+</p>
 
 ---
 
@@ -146,7 +157,7 @@ CeloArcade/
 │   ├── Super Nintendo (SNES)/
 │   └── README.md
 ├── web/
-│   ├── tv.html               # TV/PC UI + NES/SNES emulators (4:3) + storage meter (internal/microSD) + battery saves + Gamepad API
+│   ├── tv.html               # TV/PC UI + NES/SNES emulators (4:3) + grid/list library + instant search + storage meter (internal/microSD) + battery saves + Gamepad API
 │   ├── pad.html              # Mobile virtual controller (NES/SNES) + /rom upload screen
 │   ├── wifi.html             # Wi-Fi setup with full gamepad navigation & virtual keyboard
 │   ├── nes.min.js            # NES emulator core (JSNES)

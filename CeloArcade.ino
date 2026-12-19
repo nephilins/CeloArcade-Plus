@@ -6,6 +6,8 @@
 #include <SD.h>
 #include <SPI.h>
 #include <esp_http_server.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
 #include <unistd.h>
 #include "web_assets.h"
 
@@ -51,15 +53,33 @@ static const char* store_backend();  // definicao junto aos helpers de armazenam
 static inline void set_led(bool on) {
   digitalWrite(PIN_LED, (on ^ LED_ACTIVE_LOW) ? HIGH : LOW);
 }
-static constexpr int MAX_TV_CLIENTS = 4;
+static constexpr int MAX_STATIONS = 2;
+static constexpr int MAX_PADS_PER_STATION = 2;
 static constexpr const char* DEFAULT_STATIC_IP = "192.168.1.200";
 
 Preferences prefs;
 httpd_handle_t server = nullptr;
 
-static int tv_fds[MAX_TV_CLIENTS] = {-1, -1, -1, -1};
-static int p1_fd = -1;
-static int p2_fd = -1;
+// Independent play stations: each station owns one screen (TV fd) and up to
+// two phone pads (local P1/P2), plus its own pad layout mode. All routing in
+// ws_handler goes through this table via the sender fd. Guarded by
+// stations_lock (held only around lookup/allocation/cleanup, never sends).
+struct Station {
+  int tv_fd = -1;
+  int pad_fds[MAX_PADS_PER_STATION] = {-1, -1};
+  String pad_mode = "MODE:ARCADE";
+};
+static Station stations[MAX_STATIONS];
+// Screens that registered while both stations were taken (T:0). The oldest
+// waiting screen is promoted automatically when a station frees up.
+static constexpr int MAX_WAITING_TVS = 6;
+static int waiting_tv_fds[MAX_WAITING_TVS] = {-1, -1, -1, -1, -1, -1};
+static SemaphoreHandle_t stations_lock = nullptr;
+
+struct StationsLock {
+  StationsLock() { if (stations_lock) xSemaphoreTake(stations_lock, portMAX_DELAY); }
+  ~StationsLock() { if (stations_lock) xSemaphoreGive(stations_lock); }
+};
 
 static bool ap_mode = false;
 static bool wifi_configured = false;
@@ -69,7 +89,6 @@ static String saved_static_ip = DEFAULT_STATIC_IP;
 static uint32_t boot_hold_start = 0;
 static bool restart_pending = false;
 static uint32_t restart_at_ms = 0;
-static String active_pad_mode = "MODE:ARCADE";
 static String active_lang = "LANG:pt";
 static bool fs_ready = false;
 
@@ -117,44 +136,160 @@ static void ws_send_text(int fd, const char* text) {
   ws_send_text_len(fd, text, strlen(text));
 }
 
-static void broadcast_players_to_tvs() {
-  char buf[16];
-  snprintf(buf, sizeof(buf), "P:%d:%d", (p1_fd >= 0) ? 1 : 0, (p2_fd >= 0) ? 1 : 0);
-  for (int i = 0; i < MAX_TV_CLIENTS; i++) {
-    if (tv_fds[i] >= 0) ws_send_text(tv_fds[i], buf);
+// --- Station helpers (callers hold StationsLock unless noted) ---
+
+static int station_of_tv_locked(int fd) {
+  for (int s = 0; s < MAX_STATIONS; s++) {
+    if (stations[s].tv_fd == fd) return s;
   }
+  return -1;
+}
+
+// Finds a pad fd in the table; on hit returns true and sets station/slot (0-based).
+static bool pad_assignment_locked(int fd, int& station, int& slot) {
+  for (int s = 0; s < MAX_STATIONS; s++) {
+    for (int p = 0; p < MAX_PADS_PER_STATION; p++) {
+      if (stations[s].pad_fds[p] == fd) { station = s; slot = p; return true; }
+    }
+  }
+  return false;
+}
+
+// Sends the station-scoped P1/P2 presence frame to that station's TV only.
+static void send_station_players(int station) {
+  if (station < 0 || station >= MAX_STATIONS) return;
+  int tv_fd;
+  char buf[16];
+  {
+    StationsLock lock;
+    tv_fd = stations[station].tv_fd;
+    snprintf(buf, sizeof(buf), "P:%d:%d",
+             stations[station].pad_fds[0] >= 0 ? 1 : 0,
+             stations[station].pad_fds[1] >= 0 ? 1 : 0);
+  }
+  if (tv_fd >= 0) ws_send_text(tv_fd, buf);
 }
 
 static void broadcast_roms_changed() {
-  for (int i = 0; i < MAX_TV_CLIENTS; i++) {
-    if (tv_fds[i] >= 0) ws_send_text(tv_fds[i], "ROMS:CHANGED");
+  int tv_fds[MAX_STATIONS];
+  {
+    StationsLock lock;
+    for (int s = 0; s < MAX_STATIONS; s++) tv_fds[s] = stations[s].tv_fd;
+  }
+  for (int s = 0; s < MAX_STATIONS; s++) {
+    if (tv_fds[s] >= 0) ws_send_text(tv_fds[s], "ROMS:CHANGED");
   }
 }
 
-static void register_tv(int fd) {
-  for (int i = 0; i < MAX_TV_CLIENTS; i++) {
-    if (tv_fds[i] == fd) return;
+static int waiting_tv_index_locked(int fd) {
+  for (int i = 0; i < MAX_WAITING_TVS; i++) {
+    if (waiting_tv_fds[i] == fd) return i;
   }
-  for (int i = 0; i < MAX_TV_CLIENTS; i++) {
-    if (tv_fds[i] < 0) {
-      tv_fds[i] = fd;
-      return;
+  return -1;
+}
+
+// Assigns the lowest free station to a TV fd (idempotent per fd).
+// Returns the 0-based station index, or -1 when both stations are taken
+// (the fd is then queued as waiting and promoted when a station frees).
+static int register_tv_station(int fd) {
+  StationsLock lock;
+  int existing = station_of_tv_locked(fd);
+  if (existing >= 0) return existing;
+  int wi = waiting_tv_index_locked(fd);
+  for (int s = 0; s < MAX_STATIONS; s++) {
+    if (stations[s].tv_fd < 0) {
+      if (wi >= 0) waiting_tv_fds[wi] = -1;
+      stations[s].tv_fd = fd;
+      return s;
     }
   }
-  tv_fds[0] = fd;
+  if (wi < 0) {
+    for (int i = 0; i < MAX_WAITING_TVS; i++) {
+      if (waiting_tv_fds[i] < 0) { waiting_tv_fds[i] = fd; break; }
+    }
+  }
+  return -1;
+}
+
+// Pairs a pad fd. requested_station is 0-based, or -1 for FIFO (first free
+// local slot scanning stations in order). Stations without a screen are
+// skipped. Idempotent per fd. On return, station/slot are 0-based, or
+// slot = -1 for spectator (station echoes the request when given, else -1).
+// pad_mode_out receives the paired station's layout mode (default when unpaired).
+static void register_pad_station(int fd, int requested_station,
+                                 int& station, int& slot, String& pad_mode_out) {
+  StationsLock lock;
+  if (pad_assignment_locked(fd, station, slot)) {
+    pad_mode_out = stations[station].pad_mode;
+    return;
+  }
+  station = requested_station;
+  slot = -1;
+  pad_mode_out = "MODE:ARCADE";
+  for (int k = 0; k < MAX_STATIONS; k++) {
+    int s = (requested_station >= 0) ? requested_station : k;
+    if (s < 0 || s >= MAX_STATIONS) break;
+    if (stations[s].tv_fd < 0) {
+      if (requested_station >= 0) break;
+      continue;
+    }
+    for (int p = 0; p < MAX_PADS_PER_STATION; p++) {
+      if (stations[s].pad_fds[p] < 0) {
+        stations[s].pad_fds[p] = fd;
+        station = s;
+        slot = p;
+        pad_mode_out = stations[s].pad_mode;
+        return;
+      }
+    }
+    if (requested_station >= 0) break;
+  }
 }
 
 static void on_socket_close(httpd_handle_t hd, int sockfd) {
   (void)hd;
-  bool pad_changed = false;
-  if (p1_fd == sockfd) { p1_fd = -1; pad_changed = true; }
-  if (p2_fd == sockfd) { p2_fd = -1; pad_changed = true; }
-  for (int i = 0; i < MAX_TV_CLIENTS; i++) {
-    if (tv_fds[i] == sockfd) tv_fds[i] = -1;
+  int pad_station = -1;
+  int released_pads[MAX_PADS_PER_STATION] = {-1, -1};
+  int promoted_fd = -1, promoted_station = -1;
+  {
+    StationsLock lock;
+    int slot = -1;
+    if (pad_assignment_locked(sockfd, pad_station, slot)) {
+      stations[pad_station].pad_fds[slot] = -1;
+    } else {
+      pad_station = -1;
+    }
+    int wi = waiting_tv_index_locked(sockfd);
+    if (wi >= 0) waiting_tv_fds[wi] = -1;
+    int tv_station = station_of_tv_locked(sockfd);
+    if (tv_station >= 0) {
+      for (int p = 0; p < MAX_PADS_PER_STATION; p++) {
+        released_pads[p] = stations[tv_station].pad_fds[p];
+        stations[tv_station].pad_fds[p] = -1;
+      }
+      stations[tv_station].tv_fd = -1;
+      stations[tv_station].pad_mode = "MODE:ARCADE";
+      // Promote the oldest waiting screen into the freed station.
+      for (int i = 0; i < MAX_WAITING_TVS && promoted_fd < 0; i++) {
+        if (waiting_tv_fds[i] >= 0) {
+          promoted_fd = waiting_tv_fds[i];
+          waiting_tv_fds[i] = -1;
+          stations[tv_station].tv_fd = promoted_fd;
+          promoted_station = tv_station;
+        }
+      }
+    }
   }
   close(sockfd);
-  if (pad_changed) {
-    broadcast_players_to_tvs();
+  for (int p = 0; p < MAX_PADS_PER_STATION; p++) {
+    if (released_pads[p] >= 0) ws_send_text(released_pads[p], "S:0:0");
+  }
+  if (pad_station >= 0) send_station_players(pad_station);
+  if (promoted_fd >= 0) {
+    char msg[16];
+    snprintf(msg, sizeof(msg), "T:%d", promoted_station + 1);
+    ws_send_text(promoted_fd, msg);
+    send_station_players(promoted_station);
   }
 }
 
@@ -326,6 +461,14 @@ static esp_err_t wifi_post_handler(httpd_req_t* req) {
 }
 
 static esp_err_t info_get_handler(httpd_req_t* req) {
+  bool any_p1 = false, any_p2 = false;
+  {
+    StationsLock lock;
+    for (int s = 0; s < MAX_STATIONS; s++) {
+      if (stations[s].pad_fds[0] >= 0) any_p1 = true;
+      if (stations[s].pad_fds[1] >= 0) any_p2 = true;
+    }
+  }
   char json[340];
   snprintf(json, sizeof(json),
            "{\"mode\":\"%s\",\"first_run\":%s,\"ssid\":\"%s\",\"ip\":\"%s\",\"static_ip\":\"%s\",\"p1\":%s,\"p2\":%s,\"backend\":\"%s\"}",
@@ -334,8 +477,8 @@ static esp_err_t info_get_handler(httpd_req_t* req) {
            json_escape(active_ssid).c_str(),
            active_ip.c_str(),
            saved_static_ip.c_str(),
-           (p1_fd >= 0) ? "true" : "false",
-           (p2_fd >= 0) ? "true" : "false",
+           any_p1 ? "true" : "false",
+           any_p2 ? "true" : "false",
            store_backend());
   httpd_resp_set_type(req, "application/json");
   return httpd_resp_send(req, json, strlen(json));
@@ -380,67 +523,133 @@ static esp_err_t ws_handler(httpd_req_t* req) {
   int fd = httpd_req_to_sockfd(req);
 
   if (strcmp(buf, "R:TV") == 0) {
-    register_tv(fd);
+    int station = register_tv_station(fd);
     char msg[16];
-    snprintf(msg, sizeof(msg), "P:%d:%d", (p1_fd >= 0) ? 1 : 0, (p2_fd >= 0) ? 1 : 0);
+    snprintf(msg, sizeof(msg), "T:%d", station >= 0 ? station + 1 : 0);
     httpd_ws_frame_t out = {};
     out.type = HTTPD_WS_TYPE_TEXT;
     out.payload = reinterpret_cast<uint8_t*>(msg);
     out.len = strlen(msg);
     httpd_ws_send_frame(req, &out);
-  } else if (strcmp(buf, "R:PAD") == 0) {
-    int slot = 0;
-    if (p1_fd == fd || p1_fd < 0) { p1_fd = fd; slot = 1; }
-    else if (p2_fd == fd || p2_fd < 0) { p2_fd = fd; slot = 2; }
-    char reply[8];
-    snprintf(reply, sizeof(reply), "S:%d", slot);
+    if (station >= 0) send_station_players(station);
+  } else if (strcmp(buf, "R:PAD") == 0 || strncmp(buf, "R:PAD:", 6) == 0) {
+    // Optional requested station: R:PAD:<1-based station> (from the screen's QR).
+    int requested = -1;
+    bool request_valid = true;
+    if (buf[5] == ':') {
+      int n = atoi(buf + 6);
+      if (n >= 1 && n <= MAX_STATIONS) requested = n - 1;
+      else request_valid = false;
+    }
+    int station = requested, slot = -1;
+    String pad_mode = "MODE:ARCADE";
+    String lang;
+    if (request_valid) register_pad_station(fd, requested, station, slot, pad_mode);
+    {
+      StationsLock lock;
+      lang = active_lang;
+    }
+    char reply[16];
+    snprintf(reply, sizeof(reply), "S:%d:%d", slot >= 0 ? slot + 1 : 0,
+             station >= 0 ? station + 1 : 0);
     httpd_ws_frame_t out = {};
     out.type = HTTPD_WS_TYPE_TEXT;
     out.payload = reinterpret_cast<uint8_t*>(reply);
     out.len = strlen(reply);
     httpd_ws_send_frame(req, &out);
-    ws_send_text(fd, active_pad_mode.c_str());
-    ws_send_text(fd, active_lang.c_str());
-    broadcast_players_to_tvs();
+    ws_send_text(fd, pad_mode.c_str());
+    ws_send_text(fd, lang.c_str());
+    if (slot >= 0) send_station_players(station);
   } else if (buf[0] == 'B' && buf[1] == ':') {
-    for (int i = 0; i < MAX_TV_CLIENTS; i++) {
-      if (tv_fds[i] >= 0) ws_send_text_len(tv_fds[i], buf, pkt.len);
+    // Pad inputs: only to the sender station's TV, local slot rewritten.
+    const char* colon = strchr(buf + 2, ':');
+    if (colon) {
+      int station = -1, slot = -1, tv_fd = -1;
+      {
+        StationsLock lock;
+        if (pad_assignment_locked(fd, station, slot)) tv_fd = stations[station].tv_fd;
+      }
+      if (tv_fd >= 0) {
+        char out[40];
+        snprintf(out, sizeof(out), "B:%d:%s", slot + 1, colon + 1);
+        ws_send_text_len(tv_fd, out, strlen(out));
+      }
     }
   } else if (strncmp(buf, "CMD:", 4) == 0) {
-    // Global commands from Phone -> TVs (e.g. CMD:HOME)
-    for (int i = 0; i < MAX_TV_CLIENTS; i++) {
-      if (tv_fds[i] >= 0) ws_send_text_len(tv_fds[i], buf, pkt.len);
+    // Commands from Phone (e.g. CMD:HOME): only its own station's TV.
+    int station = -1, slot = -1, tv_fd = -1;
+    {
+      StationsLock lock;
+      if (pad_assignment_locked(fd, station, slot)) tv_fd = stations[station].tv_fd;
     }
+    if (tv_fd >= 0) ws_send_text_len(tv_fd, buf, pkt.len);
   } else if (buf[0] == 'M' && buf[1] == ':') {
-    // ROM upload relay: Phone -> TVs
-    for (int i = 0; i < MAX_TV_CLIENTS; i++) {
-      if (tv_fds[i] >= 0) ws_send_text_len(tv_fds[i], buf, pkt.len);
+    // ROM upload relay: Phone -> its station's TV only.
+    int station = -1, slot = -1, tv_fd = -1;
+    {
+      StationsLock lock;
+      if (pad_assignment_locked(fd, station, slot)) tv_fd = stations[station].tv_fd;
     }
+    if (tv_fd >= 0) ws_send_text_len(tv_fd, buf, pkt.len);
   } else if (buf[0] == 'A' && buf[1] == ':') {
-    // ROM upload ACK: TV -> Phones
-    if (p1_fd >= 0) ws_send_text_len(p1_fd, buf, pkt.len);
-    if (p2_fd >= 0) ws_send_text_len(p2_fd, buf, pkt.len);
-  } else if (strncmp(buf, "MODE:", 5) == 0) {
-    // Controller layout mode (MODE:ARCADE / MODE:SNES)
-    active_pad_mode = String(buf);
-    if (p1_fd >= 0) ws_send_text_len(p1_fd, buf, pkt.len);
-    if (p2_fd >= 0) ws_send_text_len(p2_fd, buf, pkt.len);
-  } else if (strncmp(buf, "LANG:", 5) == 0) {
-    // Sync language (LANG:pt / LANG:en) across TV and Phones
-    active_lang = String(buf);
-    if (p1_fd >= 0) ws_send_text_len(p1_fd, buf, pkt.len);
-    if (p2_fd >= 0) ws_send_text_len(p2_fd, buf, pkt.len);
-    for (int i = 0; i < MAX_TV_CLIENTS; i++) {
-      if (tv_fds[i] >= 0) ws_send_text_len(tv_fds[i], buf, pkt.len);
+    // ROM upload ACK: TV -> its station's pads only.
+    int station = -1;
+    int pad_fds[MAX_PADS_PER_STATION] = {-1, -1};
+    {
+      StationsLock lock;
+      station = station_of_tv_locked(fd);
+      if (station >= 0) {
+        for (int p = 0; p < MAX_PADS_PER_STATION; p++) pad_fds[p] = stations[station].pad_fds[p];
+      }
     }
+    for (int p = 0; p < MAX_PADS_PER_STATION; p++) {
+      if (pad_fds[p] >= 0) ws_send_text_len(pad_fds[p], buf, pkt.len);
+    }
+  } else if (strncmp(buf, "MODE:", 5) == 0) {
+    // Controller layout mode (MODE:ARCADE / MODE:SNES), per station.
+    int pad_fds[MAX_PADS_PER_STATION] = {-1, -1};
+    {
+      StationsLock lock;
+      int station = station_of_tv_locked(fd);
+      if (station >= 0) {
+        stations[station].pad_mode = String(buf);
+        for (int p = 0; p < MAX_PADS_PER_STATION; p++) pad_fds[p] = stations[station].pad_fds[p];
+      }
+    }
+    for (int p = 0; p < MAX_PADS_PER_STATION; p++) {
+      if (pad_fds[p] >= 0) ws_send_text_len(pad_fds[p], buf, pkt.len);
+    }
+  } else if (strncmp(buf, "LANG:", 5) == 0) {
+    // Sync language (LANG:pt / LANG:en) across all TVs and Phones (global).
+    int targets[MAX_STATIONS * (1 + MAX_PADS_PER_STATION)];
+    int n_targets = 0;
+    {
+      StationsLock lock;
+      active_lang = String(buf);
+      for (int s = 0; s < MAX_STATIONS; s++) {
+        if (stations[s].tv_fd >= 0) targets[n_targets++] = stations[s].tv_fd;
+        for (int p = 0; p < MAX_PADS_PER_STATION; p++) {
+          if (stations[s].pad_fds[p] >= 0) targets[n_targets++] = stations[s].pad_fds[p];
+        }
+      }
+    }
+    for (int i = 0; i < n_targets; i++) ws_send_text_len(targets[i], buf, pkt.len);
   } else if (buf[0] == 'V' && buf[1] == ':') {
     int player = atoi(buf + 2);
     const char* colon = strchr(buf + 2, ':');
     if (colon) {
       char vmsg[16];
       snprintf(vmsg, sizeof(vmsg), "V:%s", colon + 1);
-      if (player == 1 || player == 0) { if (p1_fd >= 0) ws_send_text(p1_fd, vmsg); }
-      if (player == 2 || player == 0) { if (p2_fd >= 0) ws_send_text(p2_fd, vmsg); }
+      int pad_fds[MAX_PADS_PER_STATION] = {-1, -1};
+      {
+        StationsLock lock;
+        int station = station_of_tv_locked(fd);
+        if (station >= 0) {
+          for (int p = 0; p < MAX_PADS_PER_STATION; p++) pad_fds[p] = stations[station].pad_fds[p];
+        }
+      }
+      if (player == 1 || player == 0) { if (pad_fds[0] >= 0) ws_send_text(pad_fds[0], vmsg); }
+      if (player == 2 || player == 0) { if (pad_fds[1] >= 0) ws_send_text(pad_fds[1], vmsg); }
     }
   }
   if (heap_buf) free(buf);
@@ -953,7 +1162,7 @@ static esp_err_t saves_base_post_handler(httpd_req_t* req) {
 
 static void start_server() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-  config.max_open_sockets = 7;
+  config.max_open_sockets = 10; // 2 stations: 6 permanent WebSockets + transient HTTP (bench-tuned, see add-independent-stations tasks 5.x)
   config.max_uri_handlers = 23;
   config.recv_wait_timeout = 30;
   config.send_wait_timeout = 30;
@@ -1104,6 +1313,7 @@ void setup() {
   delay(600);
   Serial.println("\n=== CELO ARCADE ===");
 
+  stations_lock = xSemaphoreCreateMutex();
   start_fs();
   start_wifi();
   start_server();

@@ -132,9 +132,9 @@ Card (FAT32 root)
 └── saves/    ← automatically generated per-game .srm (e.g. zelda.nes.srm)
 ```
 
-3. You can also drag ROMs into `/roms` with the card in a PC reader — they appear in
-   the TV grid on the next listing. ROMs sent through the UI go to the card while it
-   is mounted.
+3. You can also drag ROMs into `/roms` with the card in a PC reader — they appear on
+   the TV games screen (grid or list view, with instant search) on the next listing.
+   ROMs sent through the UI go to the card while it is mounted.
 
 ## 7. Firmware: build and flashing
 
@@ -235,7 +235,7 @@ reserve. The SD is accessed via VFS at mountpoint `/sd` (firmware logical paths:
 ## 9. Operation
 
 - **Boot with card** → log `[SD] microSD mounted: …` + `[FS] Backend ativo: sd`.
-  The TV shows `microSD X / Y GB` in the storage meter.
+  The TV shows `microSD X / Y GB` in the storage meter (top-right, after HOME).
 - **Boot without card (or invalid)** → `littlefs` backend, behavior identical to the
   original firmware (ROMs in `/r/`, up to 2.5 MB; saves in `/saves/` on flash).
 - **Inserting the card later** → the next ROM listing retries the mount once; if it
@@ -256,6 +256,44 @@ reserve. The SD is accessed via VFS at mountpoint `/sd` (firmware logical paths:
 - **Temporary files**: `.tmp` saves are a normal residue of an interrupted write —
   the previous valid `.srm` is never touched until the temp file is complete
   (atomic rename).
+
+### 9.1 Two independent stations (2 screens + up to 4 phones)
+
+Each connected screen becomes a **station** (the home screen footer shows
+`SCREEN 1` / `SCREEN 2`, assigned lowest-free on connect). Each station has its
+own local P1/P2: station 1 takes the 1st/2nd phones, station 2 the 3rd/4th.
+Pairing is per station — open the screen, then scan **that screen's** QR code
+(the QR encodes `?station=<n>`, and the phone chip shows e.g. `SCREEN 2 • PLAYER 1`);
+plain `/controle` links without the parameter pair FIFO-style (station 1 first).
+
+Isolation rules:
+
+- Phone inputs, the red `HOME` button, NES/SNES layout switching, vibration and
+  the ROM-upload relay only affect **that phone's station** — the other screen's
+  game keeps running untouched. Language and game-library updates stay global.
+- A 5th phone (or a phone scanning a full station's QR) is a **spectator**: it
+  connects but controls nothing until it reconnects after a slot frees.
+- Closing a screen releases its phones back to spectator; closing a phone frees
+  only its local slot. Phones never migrate between stations mid-game.
+- A **third screen** gets no station yet (footer shows `SCREENS FULL`): it can
+  still browse and play locally/Bluetooth, but receives no phone controllers
+  and does not displace an active station. Waiting screens are queued in
+  connection order and **promoted automatically** (footer switches to
+  `SCREEN 1`/`SCREEN 2`, no reload needed) when a station screen closes.
+
+Known limitation: battery saves are keyed by ROM name in shared storage, so
+playing the **same ROM on both stations at once** can overwrite each other's
+`.srm` (last autosave wins). Play different games per station.
+
+Testing caveat — two browsers on the **same PC**: a Bluetooth/USB gamepad pairs
+with the PC operating system, so **both** browser windows see the same gamepad
+via the Gamepad API (each page polls locally; the ESP never sees BT inputs).
+The window in the background has its animation loop throttled, so the gamepad
+appears to control only the focused browser; clicking the other window makes
+it respond there too, in parallel with that station's QR phone pad. This is
+expected behaviour of the shared-OS-device setup, not cross-station leakage.
+For clean two-station tests use two separate devices (tablet/phone) or one
+gamepad per screen.
 
 ## 10. Troubleshooting
 

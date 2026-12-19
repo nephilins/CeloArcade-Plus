@@ -357,6 +357,13 @@ body.snes .btn-b{
 
   let ws = null;
   let slot = 0;
+  let requestedStation = 0; // from ?station=/?mesa= (screen QR), immutable per page load
+  let station = 0;          // confirmed by the S: reply (0 = none/spectator)
+  try {
+    const q = new URLSearchParams(location.search);
+    const sv = parseInt(q.get('station') || q.get('mesa') || '', 10);
+    if (sv >= 1 && sv <= 2) requestedStation = sv;
+  } catch (_) {}
   let vibEnabled = true;
   let snesMode = true;
   let lang = 'pt';
@@ -364,13 +371,13 @@ body.snes .btn-b{
   const PL = {
     pt: {
       home: 'INÍCIO', swap: 'LADO', vib: 'VIBRA', fs: 'TELA CHEIA', mode: 'MODO',
-      p1: 'JOGADOR 1', p2: 'JOGADOR 2', spec: 'ESPECTADOR',
+      p1: 'JOGADOR 1', p2: 'JOGADOR 2', spec: 'ESPECTADOR', station: 'TELA',
       romH: 'ENVIAR JOGO PARA A TV', romP: 'Escolha um arquivo <b>.nes</b> (Nintendo) ou <b>.sfc / .smc</b> (Super Nintendo) do seu celular.',
       pick: 'ESCOLHER JOGO DO CELULAR', goPad: 'USAR COMO CONTROLE', backToast: 'Voltando à tela inicial...'
     },
     en: {
       home: 'HOME', swap: 'SWAP', vib: 'VIB', fs: 'FULLSCREEN', mode: 'MODE',
-      p1: 'PLAYER 1', p2: 'PLAYER 2', spec: 'SPECTATOR',
+      p1: 'PLAYER 1', p2: 'PLAYER 2', spec: 'SPECTATOR', station: 'SCREEN',
       romH: 'SEND GAME TO TV', romP: 'Pick a <b>.nes</b> (Nintendo) or <b>.sfc / .smc</b> (Super Nintendo) file from your phone.',
       pick: 'CHOOSE GAME FROM PHONE', goPad: 'USE AS CONTROLLER', backToast: 'Returning to Home screen...'
     }
@@ -388,9 +395,12 @@ body.snes .btn-b{
     romScreen.querySelector('p').innerHTML = L.romP;
     pickRomBigBtn.textContent = L.pick;
     goPadBtn.textContent = L.goPad;
-    if (slot === 1) pchip.textContent = L.p1;
-    else if (slot === 2) pchip.textContent = L.p2;
-    else pchip.textContent = L.spec;
+    refreshChip();
+  }
+  function refreshChip() {
+    const L = PL[lang];
+    const who = slot === 1 ? L.p1 : slot === 2 ? L.p2 : L.spec;
+    pchip.textContent = station >= 1 ? (L.station + ' ' + station + ' • ' + who) : who;
   }
   let currentMask = 0;
   let joyPointerId = null;
@@ -459,13 +469,12 @@ body.snes .btn-b{
     } catch (_) {}
   });
 
-  function setSlot(s) {
+  function setSlot(s, st) {
     slot = s;
+    if (typeof st === 'number') station = st;
     document.body.classList.remove('p0', 'p1', 'p2');
     document.body.classList.add('p' + s);
-    if (s === 1) pchip.textContent = PL[lang].p1;
-    else if (s === 2) pchip.textContent = PL[lang].p2;
-    else pchip.textContent = PL[lang].spec;
+    refreshChip();
   }
 
   function connect() {
@@ -475,13 +484,15 @@ body.snes .btn-b{
       dot.classList.add('on');
       connTxt.textContent = 'Online';
       romStat.textContent = 'Conectado! Pronto para enviar jogos.';
-      ws.send('R:PAD');
+      ws.send('R:PAD' + (requestedStation >= 1 ? ':' + requestedStation : ''));
     };
     ws.onmessage = (ev) => {
       const msg = String(ev.data || '');
       if (msg.startsWith('S:')) {
-        const s = parseInt(msg.slice(2), 10) || 0;
-        setSlot(s);
+        const parts = msg.slice(2).split(':');
+        const s = parseInt(parts[0], 10) || 0;
+        const st = parts.length > 1 ? (parseInt(parts[1], 10) || 0) : requestedStation;
+        setSlot(s, st);
         if (s > 0) vibrate([25, 35, 25]);
       } else if (msg.startsWith('V:')) {
         const ms = Math.min(400, Math.max(5, parseInt(msg.slice(2), 10) || 0));
