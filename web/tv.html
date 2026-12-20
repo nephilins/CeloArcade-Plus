@@ -893,7 +893,7 @@ html,body{
   function clearSearch() {
     searchQuery = '';
     romSearchInput.value = '';
-    gridIdx = 0;
+    gridIdx = 1; // first ROM (index 0 is the "+ ADD GAME" entry)
     renderRomGrid();
   }
   function hashAccent(str) {
@@ -1021,7 +1021,7 @@ html,body{
     catAllBtn.classList.toggle('active', cat === CAT_ALL);
     catNesBtn.classList.toggle('active', cat === CAT_NES);
     catSnesBtn.classList.toggle('active', cat === CAT_SNES);
-    gridIdx = 0;
+    gridIdx = 1; // first ROM (index 0 is the "+ ADD GAME" entry)
     renderRomGrid();
   }
   catAllBtn.addEventListener('click', () => { SFX.blip(); setCategory(CAT_ALL); });
@@ -1030,7 +1030,7 @@ html,body{
 
   romSearchInput.addEventListener('input', () => {
     searchQuery = romSearchInput.value;
-    gridIdx = 0;
+    gridIdx = 1; // first ROM (index 0 is the "+ ADD GAME" entry)
     renderRomGrid();
   });
   romClearBtn.addEventListener('click', () => { SFX.blip(); clearSearch(); romSearchInput.focus(); });
@@ -1055,6 +1055,29 @@ html,body{
     romGrid.innerHTML = '';
     gridCards = [];
 
+    // "+ ADICIONAR JOGO" is always the first entry (not buried at the end of huge libraries)
+    if (!(hasQuery && filtered.length === 0)) {
+      if (viewMode === 'list') {
+        const addRow = document.createElement('div');
+        addRow.className = 'rom-row add-row';
+        addRow.dataset.action = 'add';
+        addRow.textContent = '+ ' + tr().addCard;
+        addRow.addEventListener('mouseenter', () => { gridIdx = 0; updateGridFocus(); });
+        addRow.addEventListener('click', openAddModal);
+        romGrid.appendChild(addRow);
+        gridCards.push(addRow);
+      } else {
+        const addCard = document.createElement('div');
+        addCard.className = 'cart add-card';
+        addCard.dataset.action = 'add';
+        addCard.innerHTML = `<div class="add-plus">+</div><div style="font-size:14px;font-weight:900">${tr().addCard}</div><div style="font-size:11px;opacity:.8">${tr().addSub}</div>`;
+        addCard.addEventListener('mouseenter', () => { gridIdx = 0; updateGridFocus(); });
+        addCard.addEventListener('click', openAddModal);
+        romGrid.appendChild(addCard);
+        gridCards.push(addCard);
+      }
+    }
+
     filtered.forEach((it, idx) => {
       const isNes = (it.cat || detectCat(it.name)) === CAT_NES;
       const title = cleanRomTitle(it.name);
@@ -1070,7 +1093,7 @@ html,body{
           <span class="rom-row-play">${tr().playTag}</span>
           <button class="rom-row-del" type="button">${tr().delTag}</button>`;
         row.querySelector('.rom-row-title').textContent = title;
-        row.addEventListener('mouseenter', () => { gridIdx = idx; updateGridFocus(); });
+        row.addEventListener('mouseenter', () => { gridIdx = idx + 1; updateGridFocus(); });
         row.addEventListener('click', () => launchRom(it));
         row.querySelector('.rom-row-del').addEventListener('click', (e) => { e.stopPropagation(); askDeleteRom(it.name); });
         romGrid.appendChild(row);
@@ -1094,7 +1117,7 @@ html,body{
           </div>
         </div>`;
       card.querySelector('.cart-title').textContent = title;
-      card.addEventListener('mouseenter', () => { gridIdx = idx; updateGridFocus(); });
+      card.addEventListener('mouseenter', () => { gridIdx = idx + 1; updateGridFocus(); });
       card.addEventListener('click', () => launchRom(it));
       card.querySelector('.cart-del').addEventListener('click', (e) => { e.stopPropagation(); askDeleteRom(it.name); });
       romGrid.appendChild(card);
@@ -1110,27 +1133,6 @@ html,body{
       clearBtn.textContent = tr().searchClear;
       clearBtn.addEventListener('click', () => { SFX.blip(); clearSearch(); });
       romGrid.appendChild(empty);
-    } else if (viewMode === 'list') {
-      const addRow = document.createElement('div');
-      addRow.className = 'rom-row add-row';
-      addRow.dataset.action = 'add';
-      addRow.textContent = '+ ' + tr().addCard;
-      const addIdx = gridCards.length;
-      addRow.addEventListener('mouseenter', () => { gridIdx = addIdx; updateGridFocus(); });
-      addRow.addEventListener('click', openAddModal);
-      romGrid.appendChild(addRow);
-      gridCards.push(addRow);
-    } else {
-      // Always include a clean "+ ADICIONAR JOGO" card at the end of the grid
-      const addCard = document.createElement('div');
-      addCard.className = 'cart add-card';
-      addCard.dataset.action = 'add';
-      addCard.innerHTML = `<div class="add-plus">+</div><div style="font-size:14px;font-weight:900">${tr().addCard}</div><div style="font-size:11px;opacity:.8">${tr().addSub}</div>`;
-      const addIdx = gridCards.length;
-      addCard.addEventListener('mouseenter', () => { gridIdx = addIdx; updateGridFocus(); });
-      addCard.addEventListener('click', openAddModal);
-      romGrid.appendChild(addCard);
-      gridCards.push(addCard);
     }
 
     if (gridIdx >= gridCards.length) gridIdx = Math.max(0, gridCards.length - 1);

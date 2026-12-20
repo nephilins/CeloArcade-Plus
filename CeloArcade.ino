@@ -4,6 +4,7 @@
 #include <ESPmDNS.h>
 #include <LittleFS.h>
 #include <SD.h>
+#include <ff.h>
 #include <SPI.h>
 #include <esp_http_server.h>
 #include <freertos/FreeRTOS.h>
@@ -725,6 +726,19 @@ static String sram_base_path(const String& romName) {
 }
 static uint64_t store_total() { return sd_ready ? SD.totalBytes() : static_cast<uint64_t>(LittleFS.totalBytes()); }
 static uint64_t store_used() { return sd_ready ? SD.usedBytes() : static_cast<uint64_t>(LittleFS.usedBytes()); }
+// Cache de total/used do SD: SD.usedBytes() varre a FAT inteira (~2s num cartao de 2GB)
+// a cada listagem. TTL curto + invalidacao em upload/delete (ver handlers).
+static uint64_t sd_total_cached = 0, sd_used_cached = 0;
+static unsigned long sd_cache_at_ms = 0;
+static void store_stats_cached(uint64_t& total, uint64_t& used) {
+  unsigned long now = millis();
+  if (sd_ready && sd_cache_at_ms != 0 && (now - sd_cache_at_ms) < 30000) {
+    total = sd_total_cached; used = sd_used_cached; return;
+  }
+  total = store_total(); used = store_used();
+  if (sd_ready) { sd_total_cached = total; sd_used_cached = used; sd_cache_at_ms = now; }
+}
+static void store_stats_invalidate() { sd_cache_at_ms = 0; }
 
 static bool try_mount_sd() {
 #if defined(CONFIG_IDF_TARGET_ESP32)
@@ -751,9 +765,49 @@ static esp_err_t roms_list_get_handler(httpd_req_t* req) {
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Armazenamento indisponivel");
     return ESP_FAIL;
   }
-  uint64_t total = store_total();
-  uint64_t used = store_used();
+  uint64_t total, used;
+  store_stats_cached(total, used);
   uint64_t free_b = (total > used) ? (total - used) : 0;
+
+  if (sd_ready) {
+    // Fast path (SD): FatFs direto em passada sequencial (nome+tipo+tamanho por
+    // entrada, sem stat/fopen por arquivo) com resposta em streaming.
+    // O caminho File/openNextFile faz stat()+fopen() por entrada (vfs_api), o que
+    // leva ~1-2s por arquivo num diretorio FAT grande (~2000 entradas = travamento).
+    FF_DIR fd;
+    if (f_opendir(&fd, "0:/roms") == FR_OK) {
+      httpd_resp_set_type(req, "application/json");
+      httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+      esp_err_t err = ESP_OK;
+      String out = "{\"backend\":\"" + String(store_backend()) + "\",\"total\":" + fmt_u64(total) + ",\"used\":" + fmt_u64(used) + ",\"free\":" + fmt_u64(free_b) + ",\"roms\":[";
+      FILINFO fno;
+      bool first = true;
+      while (err == ESP_OK && f_readdir(&fd, &fno) == FR_OK && fno.fname[0]) {
+        if (fno.fattrib & AM_DIR) continue;
+        String fname = String(fno.fname);
+        if (fname.startsWith("._")) continue;  // AppleDouble criado ao copiar pelo macOS
+        bool isGz = fname.endsWith(".gz");
+        String disp = isGz ? fname.substring(0, fname.length() - 3) : fname;
+        String lower = disp;
+        lower.toLowerCase();
+        if (!(lower.endsWith(".nes") || lower.endsWith(".sfc") || lower.endsWith(".smc"))) continue;
+        out += String(first ? "" : ",") + "{\"name\":\"" + json_escape(disp) + "\",\"size\":" + String((uint64_t)fno.fsize) + ",\"gz\":" + (isGz ? "true" : "false") + "}";
+        first = false;
+        if (out.length() >= 4096) {  // lotes grandes: menos chunks TCP, listagem muito mais rapida
+          err = httpd_resp_send_chunk(req, out.c_str(), (ssize_t)out.length());
+          out = "";
+        }
+      }
+      f_closedir(&fd);
+      if (err == ESP_OK) {
+        out += "]}";
+        err = httpd_resp_send_chunk(req, out.c_str(), (ssize_t)out.length());
+      }
+      if (err == ESP_OK) err = httpd_resp_send_chunk(req, NULL, 0);  // termina o chunked (obrigatorio no esp_http_server)
+      return err;
+    }
+    // f_opendir falhou: cai para o caminho legado abaixo
+  }
 
   String json = "{\"backend\":\"" + String(store_backend()) + "\",\"total\":" + fmt_u64(total) + ",\"used\":" + fmt_u64(used) + ",\"free\":" + fmt_u64(free_b) + ",\"roms\":[";
   bool first = true;
@@ -769,7 +823,7 @@ static esp_err_t roms_list_get_handler(httpd_req_t* req) {
         String disp = isGz ? fname.substring(0, fname.length() - 3) : fname;
         String lower = disp;
         lower.toLowerCase();
-        if (lower.endsWith(".nes") || lower.endsWith(".sfc") || lower.endsWith(".smc")) {
+        if (!fname.startsWith("._") && (lower.endsWith(".nes") || lower.endsWith(".sfc") || lower.endsWith(".smc"))) {  // ignora AppleDouble do macOS
           if (!first) json += ",";
           first = false;
           json += "{\"name\":\"" + json_escape(disp) + "\",\"size\":" + String(f.size()) + ",\"gz\":" + (isGz ? "true" : "false") + "}";
@@ -853,6 +907,7 @@ static esp_err_t roms_upload_post_handler(httpd_req_t* req) {
   }
 
   Serial.printf("[ROM] Salva na Flash: %s (%u bytes)\n", targetPath.c_str(), static_cast<unsigned>(written));
+  store_stats_invalidate();
   broadcast_roms_changed();
 
   String resp = "{\"ok\":true,\"name\":\"" + json_escape(name) + "\",\"size\":" + String(written)
@@ -928,6 +983,7 @@ static esp_err_t roms_delete_post_handler(httpd_req_t* req) {
 
   if (removed) {
     Serial.printf("[ROM] Deletada da Flash: %s\n", name.c_str());
+    store_stats_invalidate();
     broadcast_roms_changed();
   }
   String resp = "{\"ok\":" + String(removed ? "true" : "false")
