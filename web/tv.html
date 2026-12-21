@@ -1318,11 +1318,23 @@ html,body{
     } catch (_) { return null; }
   }
 
+  let saveAbortCtrl = null;
   async function postSave(name, buf) {
     try {
-      const r = await fetch('/api/saves?name=' + encodeURIComponent(name), { method: 'POST', body: buf });
+      saveAbortCtrl = new AbortController();
+      const r = await fetch('/api/saves?name=' + encodeURIComponent(name), { method: 'POST', body: buf, signal: saveAbortCtrl.signal });
       return r.ok;
     } catch (_) { return false; }
+  }
+
+  // Serializa os POSTs de save: um save lento no cartao (~10s) nao deve empilhar
+  // varios POSTs concorrentes (periodico 5s + flush de saida) na fila do httpd.
+  let savePostPromise = null;
+  let exitSaveFlushed = false;
+  function postSaveTracked(name, buf) {
+    if (savePostPromise) return savePostPromise;
+    savePostPromise = postSave(name, buf).finally(() => { savePostPromise = null; });
+    return savePostPromise;
   }
 
   // Base da SRAM (offset no heap do emulador) persistida no ESP32: sobrevive a aba anonima/navegador novo
@@ -1352,7 +1364,7 @@ html,body{
     nesSaveTimer = setTimeout(async () => {
       nesSaveTimer = null;
       if (saveDirty && nesShadowSram && currentRomName) {
-        if (await postSave(currentRomName, nesShadowSram.slice().buffer)) saveDirty = false;
+        if (await postSaveTracked(currentRomName, nesShadowSram.slice().buffer)) saveDirty = false;
       }
     }, 1500);
   }
@@ -1363,20 +1375,20 @@ html,body{
     if (!currentRomName) return true;
     try {
       if (activeEmu === 'NES' && nesShadowSram && saveDirty) {
-        const ok = await postSave(currentRomName, nesShadowSram.slice().buffer);
+        const ok = await postSaveTracked(currentRomName, nesShadowSram.slice().buffer);
         if (ok) saveDirty = false;
         return ok;
       }
       if (activeEmu === 'SNES' && typeof window.SUPERNINTENDO_EXPORT_SRAM === 'function') {
         const b = window.SUPERNINTENDO_EXPORT_SRAM();
-        if (b && b.length) { const okS = await postSave(currentRomName, b.buffer); await syncSramBaseToEsp(); return okS; }
+        if (b && b.length) { const okS = await postSaveTracked(currentRomName, b.buffer); await syncSramBaseToEsp(); return okS; }
       }
     } catch (_) {}
     return true;
   }
 
   function beaconSave() {
-    if (!currentRomName || !activeEmu) return;
+    if (!currentRomName || !activeEmu || exitSaveFlushed) return;
     try {
       const url = '/api/saves?name=' + encodeURIComponent(currentRomName);
       if (activeEmu === 'NES' && nesShadowSram && saveDirty) {
@@ -1498,7 +1510,7 @@ html,body{
           try {
             if (typeof window.SUPERNINTENDO_EXPORT_SRAM !== 'function' || !currentRomName) return;
             const b = window.SUPERNINTENDO_EXPORT_SRAM();
-            if (b && b.length) { postSave(currentRomName, b.buffer); syncSramBaseToEsp(); }
+            if (b && b.length) { postSaveTracked(currentRomName, b.buffer); syncSramBaseToEsp(); }
           } catch (_) {}
         }, 5000);
         window.SUPERNINTENDO_GAME_RUNNING = true;
@@ -1510,7 +1522,21 @@ html,body{
   }
 
   async function exitEmulator() {
-    await flushSave();
+    // Nao bloquear a saida num POST de save lento no cartao (~10s no SD deste
+    // aparelho): tenta gravar por ate 3s; se nao terminar, aborta o POST e
+    // navega assim mesmo (o ultimo save completo permanece valido).
+    let flushed = false;
+    try {
+      await Promise.race([
+        flushSave().then(() => { flushed = true; }),
+        new Promise(r => setTimeout(r, 3000)),
+      ]);
+    } catch (_) {}
+    // Completo ou abandonado, nao disparar o beacon na navegacao: ele correria
+    // com o POST abandonado escrevendo o mesmo .tmp no ESP. O save anterior
+    // valido permanece intacto (escrita atomica no firmware).
+    exitSaveFlushed = true;
+    if (!flushed && saveAbortCtrl) { try { saveAbortCtrl.abort(); } catch (_) {} }
     sendPadMode('SNES');
     location.replace('/?skip=1&games=1');
   }

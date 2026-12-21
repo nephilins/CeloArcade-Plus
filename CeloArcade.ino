@@ -682,8 +682,8 @@ static String sanitize_rom_name(const String& raw) {
   if (ext != ".nes" && ext != ".sfc" && ext != ".smc") return "";
 
   String clean;
-  clean.reserve(48);
-  for (size_t i = 0; i < base.length() && clean.length() < 44; i++) {
+  clean.reserve(256);
+  for (size_t i = 0; i < base.length() && clean.length() < 240; i++) {  // ate o limite LFN (255) menos extensao/.gz/.srm
     char c = base[i];
     if (static_cast<uint8_t>(c) < 0x20 || static_cast<uint8_t>(c) > 0x7E) continue;
     if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
@@ -716,7 +716,7 @@ static String sram_base_path(const String& romName) {
   int dot = key.lastIndexOf('.');
   if (dot > 0) key = key.substring(0, dot);
   String out;
-  for (size_t i = 0; i < key.length() && out.length() < 48; i++) {
+  for (size_t i = 0; i < key.length() && out.length() < 200; i++) {
     char c = key[i];
     bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
     out += ok ? c : '_';
@@ -1033,6 +1033,15 @@ static esp_err_t saves_get_handler(httpd_req_t* req) {
   return err;
 }
 
+// Serializa POSTs de save/base: dois POSTs concorrentes no mesmo .tmp causavam
+// escrita intercalada e rename falho apos remover o save final (perda do save).
+static SemaphoreHandle_t saves_mutex = nullptr;
+struct SavesLock {
+  bool taken = false;
+  SavesLock() { if (saves_mutex && xSemaphoreTake(saves_mutex, portMAX_DELAY) == pdTRUE) taken = true; }
+  ~SavesLock() { if (taken) xSemaphoreGive(saves_mutex); }
+};
+
 static esp_err_t saves_post_handler(httpd_req_t* req) {
   if (!sd_ready) try_mount_sd();
   if (!store_ready()) {
@@ -1044,6 +1053,7 @@ static esp_err_t saves_post_handler(httpd_req_t* req) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Nome invalido");
     return ESP_FAIL;
   }
+  SavesLock savesGuard;
   int remaining = req->content_len;
   if (remaining <= 0) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Save vazio");
@@ -1055,21 +1065,28 @@ static esp_err_t saves_post_handler(httpd_req_t* req) {
   }
 
   fs::FS* store = active_fs();
-  if (!store->exists(saves_dir())) store->mkdir(saves_dir());
+  // (sem exists(saves_dir) por request: a pasta e criada na montagem do backend; cada operacao SD custa ~1s neste cartao)
   String finalPath = save_path_for(name);
   String tmpPath = finalPath + ".tmp";
-  if (store->exists(tmpPath)) store->remove(tmpPath);
+  store->remove(tmpPath);  // no-op se ausente; evita um stat extra
 
   File f = store->open(tmpPath, FILE_WRITE);
   if (!f) {
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Falha ao criar save");
     return ESP_FAIL;
   }
-  uint8_t buf[2048];
+  const size_t SAVE_CHUNK = 8192;  // lotes maiores: menos escritas/syncs na FAT (save de 128KB em ~10s -> alvo ~1-2s)
+  uint8_t* buf = (uint8_t*)malloc(SAVE_CHUNK);
+  if (!buf) {
+    f.close();
+    store->remove(tmpPath);
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Memoria insuficiente");
+    return ESP_FAIL;
+  }
   size_t written = 0;
   bool ok = true;
   while (remaining > 0) {
-    int to_read = remaining > static_cast<int>(sizeof(buf)) ? static_cast<int>(sizeof(buf)) : remaining;
+    int to_read = remaining > static_cast<int>(SAVE_CHUNK) ? static_cast<int>(SAVE_CHUNK) : remaining;
     int r = httpd_req_recv(req, reinterpret_cast<char*>(buf), to_read);
     if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
     if (r <= 0) { ok = false; break; }
@@ -1078,18 +1095,23 @@ static esp_err_t saves_post_handler(httpd_req_t* req) {
     remaining -= r;
   }
   f.close();
+  free(buf);
 
   if (!ok) {
-    store->remove(tmpPath);
+    // Sem remove() do .tmp aqui: o proximo POST de save do mesmo ROM o remove no
+    // inicio, e o save valido anterior jamais e tocado (escrita atomica so no rename).
+    // Evita um sync extra no cartao (~segundos) ao abortar um save na saida do jogo.
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Falha ao gravar save");
     return ESP_FAIL;
   }
   // Escrita atomica: o save valido anterior so e substituido apos o tmp completo.
-  if (store->exists(finalPath)) store->remove(finalPath);
   if (!store->rename(tmpPath, finalPath)) {
-    store->remove(tmpPath);
-    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Falha ao finalizar save");
-    return ESP_FAIL;
+    store->remove(finalPath);
+    if (!store->rename(tmpPath, finalPath)) {
+      store->remove(tmpPath);
+      httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Falha ao finalizar save");
+      return ESP_FAIL;
+    }
   }
   Serial.printf("[SAVE] %s (%u bytes, backend=%s)\n", finalPath.c_str(),
                 static_cast<unsigned>(written), store_backend());
@@ -1164,6 +1186,7 @@ static esp_err_t saves_base_post_handler(httpd_req_t* req) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Nome invalido");
     return ESP_FAIL;
   }
+  SavesLock savesGuard;
   int remaining = req->content_len;
   if (remaining <= 0 || remaining > 16) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Base invalida");
@@ -1189,7 +1212,7 @@ static esp_err_t saves_base_post_handler(httpd_req_t* req) {
     return ESP_FAIL;
   }
   fs::FS* store = active_fs();
-  if (!store->exists(saves_dir())) store->mkdir(saves_dir());
+  // (sem exists(saves_dir) por request: a pasta e criada na montagem do backend; cada operacao SD custa ~1s neste cartao)
   String finalPath = sram_base_path(name);
   String tmpPath = finalPath + ".tmp";
   File f = store->open(tmpPath, FILE_WRITE);
@@ -1204,11 +1227,13 @@ static esp_err_t saves_base_post_handler(httpd_req_t* req) {
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Falha ao gravar base");
     return ESP_FAIL;
   }
-  if (store->exists(finalPath)) store->remove(finalPath);
   if (!store->rename(tmpPath, finalPath)) {
-    store->remove(tmpPath);
-    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Falha ao finalizar base");
-    return ESP_FAIL;
+    store->remove(finalPath);
+    if (!store->rename(tmpPath, finalPath)) {
+      store->remove(tmpPath);
+      httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Falha ao finalizar base");
+      return ESP_FAIL;
+    }
   }
   Serial.printf("[SAVE] base SRAM %s = %s (backend=%s)\n", finalPath.c_str(), buf, store_backend());
   String resp = "{\"ok\":true,\"base\":" + String(buf) + "}";
@@ -1370,6 +1395,7 @@ void setup() {
   Serial.println("\n=== CELO ARCADE ===");
 
   stations_lock = xSemaphoreCreateMutex();
+  saves_mutex = xSemaphoreCreateMutex();
   start_fs();
   start_wifi();
   start_server();
